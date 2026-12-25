@@ -32,7 +32,7 @@ jobs:
           Get-ChildItem bin -Filter *.ps1 | ForEach-Object {
             $parseErrors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$parseErrors)
-            if ($parseErrors) { throw ($parseErrors | Out-String) }
+            foreach ($issue in $parseErrors) { throw "$($_.Name) line $($issue.Extent.StartLineNumber) - $($issue.Message)" }
           }
 
       - name: Run unit tests

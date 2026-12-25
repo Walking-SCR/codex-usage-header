@@ -1,4 +1,4 @@
-# Codex Quota Header - Windows 11 x64 安装程序（PowerShell）
+﻿# Codex Quota Header - Windows 11 x64 安装程序（PowerShell）
 #
 # 安全与兼容原则：
 # 1. 严格核验 x64 架构与 Node.js v18+；

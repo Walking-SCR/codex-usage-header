@@ -1,4 +1,4 @@
-# Codex Quota Header - 安全卸载程序（PowerShell）
+﻿# Codex Quota Header - 安全卸载程序（PowerShell）
 #
 # 原则：
 # 1. 先优雅停止核实属于本插件的 Node.js 监控进程，绝不伤害用户正在使用的 ChatGPT 客户端；

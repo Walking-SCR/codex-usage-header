@@ -1,4 +1,4 @@
-# Codex Quota Header - Windows 11 x64 P0 可行性探针启动器
+﻿# Codex Quota Header - Windows 11 x64 P0 可行性探针启动器
 #
 # 用法:
 #   .\bin\win-probe.ps1 [-Port 9229] [-Json] [-ReportPath <path>]
