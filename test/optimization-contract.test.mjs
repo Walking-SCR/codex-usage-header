@@ -54,6 +54,18 @@ assert.match(overlayMain, /- \(void\)pauseTimers/, 'Claude overlay helper must p
 assert.match(overlayMain, /- \(void\)resumeTimers/, 'Claude overlay helper must resume timers when Claude activates');
 assert.match(overlayMain, /kCGWindowListOptionOnScreenOnly \| kCGWindowListExcludeDesktopElements/, 'WindowServer query must exclude offscreen/desktop windows');
 assert.match(overlayMain, /0\.016/, 'Active resize tracking must run at ~60Hz');
+assert.match(overlayMain, /com\.google\.antigravity/, 'Overlay helper must support Antigravity fallback');
+assert.match(overlayMain, /activeCdpClients/, 'Overlay helper must hide Antigravity fallback when CDP is active');
+assert.match(overlayMain, /hubSurfaceBackgroundColor/, 'Overlay helper must detect Antigravity Desktop dark mode from hubSurfaceBackgroundColor');
+assert.match(overlayMain, /app_storage\.json/, 'Overlay helper must read Antigravity app_storage.json');
+assert.match(overlayMain, /st_mtimespec\.tv_nsec/, 'Overlay helper must cache theme file using nanosecond mtime');
+assert.match(overlayMain, /resolvedActiveTargetBundleId/, 'Overlay helper must resolve frontmost bundle on initial tick');
+assert.match(overlayMain, /0\.2126 \* r \+ 0\.7152 \* g \+ 0\.0722 \* b/, 'Overlay helper must compute relative luminance');
+const overlayBuildSrc = readFileSync(join(root, 'src/claude-overlay/build-overlay.mjs'), 'utf8');
+assert.match(overlayBuildSrc, /root\.dataset\.theme = 'dark'/, 'overlay __setTheme must set data-theme');
+assert.match(overlayBuildSrc, /window\.__codexUsageHeaderRelayout\?\.\(\)/, 'overlay __setTheme must trigger immediate relayout/rerender');
+assert.match(renderer, /data-agy-theme/, 'isDarkAppearance must check data-agy-theme');
+assert.match(renderer, /surfaceLum/, 'isDarkAppearance must inspect inner surface background when body/root is transparent');
 assert.match(installSh, /codesign --force --sign - --identifier "com\.codex-usage-header\.claude-overlay-helper"/, 'Installer must preserve ad-hoc code signing identity for TCC');
 
 // 实测 measureAvailableWidth 在 display:contents 包装锚点与嵌套顶栏槽位下缩窄窗口的实时跟手性

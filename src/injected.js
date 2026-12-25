@@ -444,7 +444,9 @@
     const checkEl = el => {
       if (!el) return '';
       const ds = el.dataset || {};
-      const attr = ds.theme || ds.colorScheme || ds.mode || el.getAttribute?.('data-theme') || el.getAttribute?.('data-mode') || '';
+      const attr = ds.theme || ds.colorScheme || ds.mode || ds.agyTheme || ds.newuxTheme
+        || el.getAttribute?.('data-theme') || el.getAttribute?.('data-mode')
+        || el.getAttribute?.('data-agy-theme') || el.getAttribute?.('data-newux-theme') || '';
       if (/dark/i.test(attr)) return 'dark';
       if (/light/i.test(attr)) return 'light';
       const cls = el.classList;
@@ -461,10 +463,16 @@
       const rootStyle = root ? getComputedStyle(root) : null;
       const bodyStyle = body ? getComputedStyle(body) : null;
       const cs = String(bodyStyle?.colorScheme || rootStyle?.colorScheme || '').toLowerCase();
-      if (cs === 'dark') return true;
-      if (cs === 'light') return false;
+      if (cs === 'dark' || cs === 'only dark') return true;
+      if (cs === 'light' || cs === 'only light') return false;
       const lum = parseRgbLuminance(bodyStyle?.backgroundColor) ?? parseRgbLuminance(rootStyle?.backgroundColor);
       if (lum !== null) return lum < 128;
+      // Antigravity CDP fallback: root/body may be transparent while inner hub surface carries #070708 etc.
+      const surface = document.querySelector?.('[class*="agy-layout-vars"], [class*="@container/titlebar"], #root, #app, main');
+      if (surface) {
+        const surfaceLum = parseRgbLuminance(getComputedStyle(surface)?.backgroundColor);
+        if (surfaceLum !== null) return surfaceLum < 128;
+      }
     } catch { /* ignore style access errors */ }
 
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -883,12 +891,26 @@
     // 应显示“明细不可用”，而不是让加载动画一直转。
     vouchersLoading = false;
     const unlimited = credits.unlimited === true || credits.unlimited === 'true';
+    const ordinaryUsageAllowedRaw = root.ordinaryUsageAllowed ?? root.ordinary_usage_allowed
+      ?? legacy.ordinaryUsageAllowed ?? legacy.ordinary_usage_allowed
+      ?? raw.ordinaryUsageAllowed ?? raw.ordinary_usage_allowed;
+    const spendControlReachedRaw = root.spendControlReached ?? root.spend_control_reached
+      ?? legacy.spendControlReached ?? legacy.spend_control_reached
+      ?? raw.spendControlReached ?? raw.spend_control_reached;
+    const rateLimitReachedTypeRaw = root.rateLimitReachedType ?? root.rate_limit_reached_type
+      ?? legacy.rateLimitReachedType ?? legacy.rate_limit_reached_type
+      ?? raw.rateLimitReachedType ?? raw.rate_limit_reached_type;
     return {
       status: 'ready',
       primary: effectivePrimary,
       secondary,
       planType: planType || null,
       showFiveHours,
+      ordinaryUsageAllowed: typeof ordinaryUsageAllowedRaw === 'boolean' ? ordinaryUsageAllowedRaw : null,
+      spendControlReached: typeof spendControlReachedRaw === 'boolean' ? spendControlReachedRaw : null,
+      rateLimitReachedType: typeof rateLimitReachedTypeRaw === 'string' && rateLimitReachedTypeRaw.trim()
+        ? rateLimitReachedTypeRaw.trim()
+        : null,
       creditBalance: {
         value: balance,
         displayValue: unlimited ? t('unlimited') : formatCreditBalance(balance),
@@ -1683,6 +1705,11 @@
   function getModelProfile(modelId, isZh) {
     const id = String(modelId || '').toLowerCase();
     if (id.includes('claude')) return isZh ? '长上下文深度推理' : 'Deep Reasoning';
+    if (id.includes('orchestrator')) return isZh ? '多智能体编排调度' : 'Agent Orchestrator';
+    if (id.includes('neon')) return isZh ? '旗舰多模态推理' : 'Flagship Multimodal';
+    if (id.includes('carbon')) return isZh ? '深度推理主力' : 'Deep Reasoning Core';
+    if (id.includes('helium')) return isZh ? '轻量高速响应' : 'Lightweight Fast';
+    if (id.includes('hydrogen')) return isZh ? '高吞吐极速模型' : 'High-Throughput Fast';
     if (id.includes('luna')) return isZh ? '极速经济型推理' : 'Fast & Affordable';
     if (id.includes('astra') || id.includes('ultra') || id.includes('o1') || id.includes('o3')) return isZh ? '复杂高智力任务' : 'Complex Reasoning';
     if (id.includes('sol')) return isZh ? '主力编码推理' : 'Primary Coding';
@@ -3085,11 +3112,75 @@
     return rect && rect.width > 0 && rect.height > 0 ? rect : null;
   }
 
+  function hasNonVarClassMatch(element, pattern) {
+    const rawClass = typeof element?.className === 'string'
+      ? element.className
+      : (typeof element?.getAttribute === 'function' ? (element.getAttribute('class') || '') : '');
+    if (!rawClass) return false;
+    const tokens = rawClass.split(/\s+/);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok || tok.startsWith('[') || tok.includes(':[--')) continue;
+      if (tok.includes('[--')) continue;
+      if (pattern.test(tok)) return true;
+    }
+    return false;
+  }
+
+  function hasSidebarAncestor(element, stopAt = null) {
+    const headerBoundary = stopAt
+      || element?.closest?.('header')
+      || element?.closest?.('[data-app-shell-header-toolbar="true"]');
+    let cur = element;
+    while (cur) {
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (tag === 'NAV' || tag === 'ASIDE') return true;
+      const role = typeof cur.getAttribute === 'function' ? cur.getAttribute('role') : null;
+      if (role === 'navigation') return true;
+      if (typeof cur.hasAttribute === 'function' && cur.hasAttribute('data-sidebar')) return true;
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute('data-sidebar') !== null) return true;
+      if (cur.classList?.contains?.('sidebar') || hasNonVarClassMatch(cur, /(?:^|[-_])sidebar(?:$|[-_])/i)) return true;
+      if (headerBoundary && cur === headerBoundary) return false;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function hasExcludedPanelAncestor(element) {
+    const headerBoundary = element?.closest?.('header')
+      || element?.closest?.('[data-app-shell-header-toolbar="true"]');
+    let cur = element;
+    while (cur) {
+      if (cur.classList?.contains?.('summary-panel')) return true;
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute('data-summary-panel') !== null) return true;
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute('data-sidebar') !== null) return true;
+      if (hasNonVarClassMatch(cur, /(?:^|[-_])(?:preview|drawer|dialog|modal|sidebar)(?:$|[-_])/i)) return true;
+      if (headerBoundary && cur === headerBoundary) return false;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isVisibilityHiddenInAncestors(element) {
+    let cur = element;
+    while (cur && cur.nodeType !== 9) {
+      const cs = getComputedStyle(cur);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function isVisible(element) {
+    if (element?.closest?.('[hidden],[inert],[aria-hidden="true"]')) return false;
+    if (element?.checkVisibility && !element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
     const rect = visibleRect(element);
     if (!(rect && rect.top < 80 && rect.bottom > 0 && rect.right > 0 && rect.left < window.innerWidth)) return false;
-    const style = element ? getComputedStyle(element) : null;
-    return Boolean(style && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0);
+    if (element?.checkVisibility) {
+      const style = getComputedStyle(element);
+      return Boolean(style && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0);
+    }
+    return !isVisibilityHiddenInAncestors(element);
   }
 
   const THREAD_ACTION_RE = /^聊天操作$|^chat actions?$|^more$/i;
@@ -3129,7 +3220,7 @@
     let centerSum = 0;
     let centerCount = 0;
     for (const el of candidates) {
-      if (el.closest?.('codex-usage-header-host, #codex-usage-popover-v24, aside, nav, [class*="sidebar"]')) continue;
+      if (el.closest?.('codex-usage-header-host, #codex-usage-popover-v24') || hasSidebarAncestor(el)) continue;
       const r = visibleRect(el);
       if (!r || r.top < 0 || r.top >= 48 || r.height > 44 || r.width > 220) continue;
       if (r.left >= winW - 320 && r.left > winW * 0.5) {
@@ -3169,7 +3260,7 @@
   function isWindowCaptionControl(el) {
     if (!el) return false;
     // 排除非顶层抽屉、预览窗、侧边栏、卡片、模态框内部的普通按钮
-    if (el.closest?.('.summary-panel, [data-summary-panel], [class*="preview"], [class*="drawer"], [class*="dialog"], [class*="modal"], [class*="sidebar"]')) {
+    if (hasExcludedPanelAncestor(el)) {
       return false;
     }
     const label = (el.getAttribute?.('aria-label') || el.getAttribute?.('title') || el.className || '').toLowerCase();
@@ -3248,14 +3339,14 @@
     const buttonRect = visibleRect(button);
     if (!headerRect || !buttonRect || headerRect.height > 80 || headerRect.width < 220) return null;
 
-    // 严禁锚定到侧边栏区域
-    if (button.closest?.('nav, aside, [role="navigation"], .sidebar, [class*="sidebar"]')) return null;
+    // 严禁锚定到侧边栏区域（不越过所属 header/toolbar，且排除 Tailwind CSS 变量类名 [--sidebar-...]）
+    if (hasSidebarAncestor(button, header)) return null;
 
     // 按钮必须位于所属顶栏容器的右侧操作区，分屏预览时以 header 自身宽度与偏移判定
     const minLeft = headerRect.left + Math.max(80, headerRect.width * 0.25);
     if (buttonRect.left < minLeft) return null;
 
-    // 从 button 自底向上寻找直接的排版定位容器（unwrap display: contents、span 与单个小尺寸包装 div）
+    // 从 button 自底向上寻找直接的排版定位容器（unwrap display: contents、span、capsule-* 胶囊按钮组与单个小尺寸包装 div）
     let reference = button;
     while (reference?.parentElement && reference.parentElement !== header) {
       const parent = reference.parentElement;
@@ -3263,6 +3354,15 @@
       if (pStyle.display === 'contents' || parent.tagName === 'SPAN') {
         reference = parent;
         continue;
+      }
+      if (hasNonVarClassMatch(parent, /^capsule[-_]/i) && parent.parentElement) {
+        const gpClass = typeof parent.parentElement.className === 'string'
+          ? parent.parentElement.className
+          : (typeof parent.parentElement.getAttribute === 'function' ? (parent.parentElement.getAttribute('class') || '') : '');
+        if (/(?:^|\s)(?:ms-auto|justify-end)(?:\s|$)/.test(gpClass)) {
+          reference = parent;
+          continue;
+        }
       }
       if (isNewChat) {
         const pRect = visibleRect(parent);
@@ -3289,7 +3389,7 @@
     const shellToolbars = [...doc.querySelectorAll('[data-app-shell-header-toolbar="true"]')];
     const shellToolbar = shellToolbars.find(candidate => {
       const rect = visibleRect(candidate);
-      return rect && rect.top < 80 && rect.height <= 80;
+      return rect && rect.top < 80 && rect.height <= 80 && isVisible(candidate);
     });
     if (!shellToolbar) return null;
     const header = shellToolbar.closest('header') || shellToolbar;
@@ -3335,20 +3435,30 @@
         placement: 'overlay',
       };
     }
-    const agyActions = doc.querySelector?.('.agy-layout-vars.justify-end, [class*="agy-layout-vars"][class*="justify-end"]');
-    if (agyActions) {
+    const agyActions = doc.querySelector?.('.agy-layout-vars.justify-end, [class*="agy-layout-vars"][class*="justify-end"]')
+      || (isExternalHostSurface(doc) && doc.querySelector?.('[class*="@container/titlebar"] [class*="justify-end"]'));
+    if (agyActions && isVisible(agyActions)) {
       const titlebarRow = agyActions.closest?.('[class*="@container/titlebar"]') || agyActions.parentElement;
       return {
         header: titlebarRow || agyActions,
         toolbar: agyActions,
         container: agyActions,
-        reference: agyActions.firstChild,
+        reference: [...(agyActions.children || [])].find(child => !child.matches?.(HOST_TAG)) || null,
         placement: 'antigravity',
       };
     }
     if (isExternalHostSurface(doc)) {
       const extPoint = resolveExternalClientMountPoint(doc);
       if (extPoint) return extPoint;
+    }
+    // The active shell can coexist with retained, inert chat pages.
+    for (const toolbar of doc.querySelectorAll('[data-app-shell-header-toolbar="true"]')) {
+      if (!isVisible(toolbar) || !toolbar.closest?.('[data-app-shell-main-titlebar]')) continue;
+      const group = toolbar.lastElementChild;
+      if (group && group !== toolbar.firstElementChild && isVisible(group)
+          && group.querySelector('button') && visibleRect(group).left > visibleRect(toolbar).left + 80) {
+        return { header: toolbar.closest('header') || toolbar, toolbar, container: toolbar, reference: group, placement: 'chat' };
+      }
     }
     const isInHeaderScope = btn => Boolean(
       btn.closest?.('header')
@@ -3408,8 +3518,14 @@
       if (point) return point;
     }
 
-    // Tier 6：首页/新聊天极简顶栏兜底（右侧无任何原生操作按钮时，直接挂载到顶栏 header 最右端实现右对齐）。
-    const header = doc.querySelector ? doc.querySelector("header") : null;
+    // Tier 6：首页/新聊天极简顶栏兜底（优先选择可见且包含 [data-app-shell-header-toolbar="true"] 的顶栏）。
+    const visibleHeaders = [...doc.querySelectorAll('header')].filter(el => {
+      const rect = visibleRect(el);
+      return rect && rect.height <= 80 && rect.width >= 220 && isVisible(el);
+    });
+    const header = visibleHeaders.find(el => Boolean(el.querySelector?.('[data-app-shell-header-toolbar="true"]')))
+      || visibleHeaders[0]
+      || null;
     if (header) {
       const headerRect = visibleRect(header);
       if (headerRect && headerRect.height <= 80 && headerRect.width >= 220) {
@@ -3478,7 +3594,9 @@
       const wasHost = host;
       host = existing;
       let changed = false;
-      const needsMove = existing.parentElement !== point.container
+      const hostHidden = Boolean(existing.closest?.('[hidden],[inert],[aria-hidden="true"]')) || !isVisible(existing);
+      const needsMove = hostHidden
+        || existing.parentElement !== point.container
         || (point.reference ? existing.nextElementSibling !== point.reference : existing.parentElement.lastElementChild !== existing);
       if (needsMove) {
         if (point.reference) point.container.insertBefore(existing, point.reference);
@@ -3607,6 +3725,7 @@
     const headerSelectors = 'header,[role="toolbar"],[data-app-shell-header-toolbar="true"],[data-app-shell-header-obstacle="true"]';
     const isHeaderMutation = record => {
       const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+      if (record.type === 'attributes') return target?.matches?.(headerSelectors) || target?.querySelector?.(headerSelectors);
       if (target?.closest?.(headerSelectors)) return true;
       const containsHeader = [...(record.addedNodes || []), ...(record.removedNodes || [])].some(node => {
         if (node.nodeType !== 1) return false;
@@ -3638,7 +3757,8 @@
         }
       });
     });
-    mountObserver.observe(document.documentElement, { childList: true, subtree: true });
+    mountObserver.observe(document.documentElement, { childList: true, subtree: true,
+      attributes: true, attributeFilter: ['inert', 'hidden', 'aria-hidden'] });
     rootThemeObserver?.disconnect();
     rootThemeObserver = new MutationObserver(() => {
       const nextDark = isDarkAppearance();

@@ -10,22 +10,35 @@ import {
   classifyModel,
   parseAntigravityGenMetadataBlob,
   parseAntigravityStepTimestamp,
+  statSqliteWithWal,
+  getAntigravityAppVersion,
+  getAntigravityUserAgent,
+  isZstdSupported,
+  DEFAULT_ANTIGRAVITY_VERSION,
+  SOURCES_VERSION,
   TokenRollupEngine,
+  ExtendedUsageCoordinator,
 } from '../src/extended-usage.mjs';
+import * as zlib from 'node:zlib';
 
 console.log('Testing: extended token usage engine...');
 
 // 1. 模型分类
 assert.equal(classifyModel('gpt-5.6-sol'), 'GPT');
 assert.equal(classifyModel('gpt-6-astra'), 'GPT');
+assert.equal(classifyModel('gpt-6.3-astra'), 'GPT');
 assert.equal(classifyModel('o1-preview'), 'GPT');
 assert.equal(classifyModel('o3-mini'), 'GPT');
 assert.equal(classifyModel('gemini-3.8-flash-high'), 'Gemini');
 assert.equal(classifyModel('gemini-2.5-pro'), 'Gemini');
+assert.equal(classifyModel('gemini-4-neon'), 'Gemini');
+assert.equal(classifyModel('gemini-4-helium'), 'Gemini');
+assert.equal(classifyModel('orchestrator'), 'Gemini');
 assert.equal(classifyModel('glm-5.2'), 'GLM');
 assert.equal(classifyModel('deepseek-v4-flash'), 'DeepSeek');
 assert.equal(classifyModel('claude-sonnet-4-6'), 'Claude');
 assert.equal(classifyModel('minimax-m3'), 'MiniMax');
+assert.equal(classifyModel('grok-4.7-build-fast'), 'Other');
 assert.equal(classifyModel('unmapped-model-x'), 'Other');
 
 // 2. 数字格式化
@@ -320,33 +333,210 @@ try {
   assert.equal(multiEngine.data.days[chunkDate]['gemini-4-argon-s'], 600);
 
   // 测试 Antigravity gen_metadata 与 step.metadata Protobuf 解析器
-  const sampleUsageSub = Buffer.from([
-    0x08, 0x01, // field 1: model_enum = 1
-    0x10, 0x64, // field 2: input_tokens = 100
-    0x18, 0x28, // field 3: output_tokens = 40
-    0x30, 0x0a, // field 6: cached_tokens = 10
-    0x3a, 0x08, ...Buffer.from('bot-1234'), // field 7: botId = "bot-1234"
-  ]);
-  const modelBytes = Buffer.from('gemini-4-argon-high');
-  const sampleEntrySub = Buffer.concat([
-    Buffer.from([0x22, sampleUsageSub.length]),
-    sampleUsageSub,
-    Buffer.from([0x9a, 0x01, modelBytes.length]),
-    modelBytes,
-  ]);
-  const sampleGenBlob = Buffer.concat([
-    Buffer.from([0x0a, sampleEntrySub.length]),
-    sampleEntrySub,
-  ]);
-  const parsedEntries = parseAntigravityGenMetadataBlob(sampleGenBlob);
+  // f5 = true cached input tokens; f6 = constant enum (24=Gemini, 26=Claude) must NOT be added.
+  const encodeGenBlob = ({ inTok = 100, outTok = 40, cacheTok = 10, f6Enum = 24, botId = 'bot-1234', model = 'gemini-4-argon-high', displayModel = '' }) => {
+    const parts = [
+      Buffer.from([0x08, 0x01]), // f1: model_enum
+      Buffer.from([0x10, inTok]), // f2: input_tokens
+      Buffer.from([0x18, outTok]), // f3: output_tokens
+      Buffer.from([0x28, cacheTok]), // f5: cached_tokens
+      Buffer.from([0x30, f6Enum]), // f6: enum (NOT cached tokens!)
+    ];
+    if (botId) parts.push(Buffer.from([0x3a, botId.length, ...Buffer.from(botId)]));
+    const usageSub = Buffer.concat(parts);
+    const entryParts = [Buffer.from([0x22, usageSub.length]), usageSub];
+    if (model) entryParts.push(Buffer.from([0x9a, 0x01, model.length]), Buffer.from(model));
+    if (displayModel) entryParts.push(Buffer.from([0xaa, 0x01, displayModel.length]), Buffer.from(displayModel));
+    const entrySub = Buffer.concat(entryParts);
+    return Buffer.concat([Buffer.from([0x0a, entrySub.length]), entrySub]);
+  };
+  const parsedEntries = parseAntigravityGenMetadataBlob(encodeGenBlob({}));
   assert.equal(parsedEntries.length, 1);
   assert.equal(parsedEntries[0].botId, 'bot-1234');
   assert.equal(parsedEntries[0].model, 'gemini-4-argon-high');
-  assert.equal(parsedEntries[0].tokens, 150);
+  assert.equal(parsedEntries[0].tokens, 150, 'must sum f2+f3+f5 and exclude f6 enum');
+
+  // Antigravity 2.43.1: 23-char base64url ID (no bot- prefix) + empty f7 + f21 displayName fallback
+  const neonEntries = parseAntigravityGenMetadataBlob(encodeGenBlob({
+    inTok: 80, outTok: 20, cacheTok: 15, f6Enum: 24, botId: 'Xdcta-GPDfzSqfkPieDW0Qc', model: 'gemini-4-neon',
+  }));
+  assert.equal(neonEntries.length, 1);
+  assert.equal(neonEntries[0].model, 'gemini-4-neon');
+  assert.equal(neonEntries[0].tokens, 115);
+  const emptyIdEntries = parseAntigravityGenMetadataBlob(encodeGenBlob({
+    inTok: 50, outTok: 10, cacheTok: 5, f6Enum: 26, botId: '', model: '', displayModel: 'Gemini 4 Helium',
+  }));
+  assert.equal(emptyIdEntries.length, 1);
+  assert.equal(emptyIdEntries[0].model, 'Gemini 4 Helium', 'must fallback to f1.21 when f1.19 is empty');
+  assert.equal(emptyIdEntries[0].tokens, 65);
 
   const sampleStepMeta = Buffer.from([0x0a, 0x06, 0x08, 0x80, 0x80, 0xc0, 0xd6, 0x06]);
   const parsedTs = parseAntigravityStepTimestamp(sampleStepMeta);
   assert.ok(Number.isFinite(parsedTs) && parsedTs > 1e12, '必须正确解码 step.metadata 的 Timestamp 秒数');
+
+  // 测试 Antigravity SQLite WAL 跟踪与 gen_metadata.size === 0 (length(g.data) > 20)
+  const { DatabaseSync } = await import('node:sqlite').catch(() => ({ DatabaseSync: null }));
+  if (DatabaseSync) {
+    const agDir = join(testDir, 'agy-convs');
+    mkdirSync(agDir, { recursive: true });
+    const dbPath = join(agDir, 'test-session.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, size INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+    const blob1 = encodeGenBlob({ inTok: 60, outTok: 20, cacheTok: 10, botId: 'Xdcta-GPDfzSqfkPieDW0Qc', model: 'gemini-4-helium' });
+    db.prepare('INSERT INTO gen_metadata (idx, size, data) VALUES (?, ?, ?)').run(1, 0, blob1);
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, sampleStepMeta);
+    const walStats1 = statSqliteWithWal(dbPath);
+    assert.ok(walStats1.effectiveMtime > 0);
+    const agEngine = new TokenRollupEngine({ baseDir: testDir, sessionsDir: join(testDir, 'empty-s'), antigravityDir: agDir });
+    agEngine.enabled = true;
+    await agEngine.scanAntigravityDbIncremental(dbPath);
+    const stepDate = toShanghaiDate(parsedTs);
+    assert.equal(agEngine.data.days[stepDate]?.['gemini-4-helium'], 90, 'must read gen_metadata rows where size === 0 and length(data) > 20');
+    // Append second row while WAL is still open (db mtime may not change, only -wal changes)
+    const blob2 = encodeGenBlob({ inTok: 40, outTok: 10, cacheTok: 5, botId: 'Ydcta-GPDfzSqfkPieDW0Qd', model: 'gemini-4-helium' });
+    db.prepare('INSERT INTO gen_metadata (idx, size, data) VALUES (?, ?, ?)').run(2, 0, blob2);
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(2, sampleStepMeta);
+    const walStats2 = statSqliteWithWal(dbPath);
+    assert.ok(walStats2.walSize > 0, 'active WAL file must be detected by statSqliteWithWal');
+    await agEngine.scanAntigravityDbIncremental(dbPath);
+    assert.equal(agEngine.data.days[stepDate]?.['gemini-4-helium'], 145, 'must detect new rows in active WAL');
+    db.close();
+  }
+
+  // 测试 Codex token_usage_record 兜底（严格仅在无 token_count 时生效，绝不双计）
+  const turOnlyFile = join(testDir, 'tur-only.jsonl');
+  writeFileSync(turOnlyFile, [
+    JSON.stringify({ type: 'token_usage_record', timestamp: nowIso, payload: { response_id: 'r1', model: 'gpt-6.3-astra', usage: { total_tokens: 120 } } }),
+    JSON.stringify({ type: 'token_usage_record', timestamp: nowIso, payload: { response_id: 'r1', model: 'gpt-6.3-astra', usage: { total_tokens: 120 } } }),
+    JSON.stringify({ type: 'token_usage_record', timestamp: nowIso, payload: { response_id: 'r2', model: 'gpt-6.3-astra', usage: { input_tokens: 50, output_tokens: 30 } } }),
+  ].join('\n') + '\n');
+  const turEngine = new TokenRollupEngine({ baseDir: testDir, sessionsDir: join(testDir, 'empty-s2') });
+  turEngine.enabled = true;
+  await turEngine.scanFileIncremental(turOnlyFile);
+  assert.equal(turEngine.data.days[chunkDate]?.['gpt-6.3-astra'], 200, 'token_usage_record fallback must sum unique response_ids');
+
+  const bothFile = join(testDir, 'both-events.jsonl');
+  writeFileSync(bothFile, [
+    JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra' } }),
+    JSON.stringify({ type: 'token_usage_record', timestamp: nowIso, payload: { response_id: 'r1', model: 'gpt-6.3-astra', usage: { total_tokens: 999 } } }),
+    JSON.stringify({ type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 100 } } } }),
+    JSON.stringify({ type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 160 } } } }),
+  ].join('\n') + '\n');
+  await turEngine.scanFileIncremental(bothFile);
+  assert.equal(turEngine.data.days[chunkDate]?.['gpt-6.3-astra'], 260, 'must NOT double-count token_usage_record when token_count exists');
+
+  // If token_count arrives later in a follow-up append, previously applied TUR fallback is rolled back.
+  writeFileSync(turOnlyFile, [
+    JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 500 } } } }),
+    JSON.stringify({ type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 550 } } } }),
+  ].join('\n') + '\n', { flag: 'a' });
+  await turEngine.scanFileIncremental(turOnlyFile);
+  assert.equal(turEngine.data.days[chunkDate]?.['gpt-6.3-astra'], 110, 'late token_count must roll back prior TUR fallback (60 + 50)');
+
+  // Pre-upgrade .jsonl cursor ({ inode, offset, lastTotal } without hasTokenCount) must infer hasTokenCount=true
+  // so appended token_usage_record lines are never double-counted on top of lastTotal.
+  const upgradedJsonlFile = join(testDir, 'upgraded-live.jsonl');
+  const initialHeader = JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra' } }) + '\n';
+  writeFileSync(upgradedJsonlFile, initialHeader);
+  const upSt = statSync(upgradedJsonlFile);
+  turEngine.data.files[upgradedJsonlFile] = {
+    inode: upSt.ino || `${upSt.birthtimeMs || upSt.ctimeMs || 0}`,
+    offset: upSt.size,
+    lastTotal: 1000,
+    currentModel: 'gpt-6.3-astra',
+    mtime: upSt.mtimeMs,
+  };
+  writeFileSync(upgradedJsonlFile, JSON.stringify({
+    type: 'token_usage_record',
+    timestamp: nowIso,
+    payload: { response_id: 'legacy-tur-1', model: 'gpt-6.3-astra', usage: { total_tokens: 999 } },
+  }) + '\n', { flag: 'a' });
+  await turEngine.scanFileIncremental(upgradedJsonlFile);
+  assert.equal(turEngine.data.files[upgradedJsonlFile].hasTokenCount, true, 'upgraded cursor with lastTotal must set hasTokenCount=true');
+  assert.equal(turEngine.data.days[chunkDate]?.['gpt-6.3-astra'], 110, 'upgraded cursor must ignore appended token_usage_record');
+
+  // 测试 .jsonl.zst 解压读取、历史升级防双计、与 .jsonl -> .jsonl.zst 游标迁移
+  if (isZstdSupported()) {
+    const zstSessionsDir = join(testDir, 'zst-sessions');
+    mkdirSync(zstSessionsDir, { recursive: true });
+    const legacyZst = join(zstSessionsDir, 'rollout-legacy.jsonl.zst');
+    const newZst = join(zstSessionsDir, 'rollout-new.jsonl.zst');
+    const mkZstLines = (delta) => zlib.zstdCompressSync(Buffer.from([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 100 } } } }),
+      JSON.stringify({ type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 100 + delta } } } }),
+    ].join('\n') + '\n'));
+    writeFileSync(legacyZst, mkZstLines(500));
+    writeFileSync(newZst, mkZstLines(250));
+    const cutoffIso = new Date(Date.now() - 60000).toISOString();
+    const { utimesSync } = await import('node:fs');
+    const pastSec = (Date.now() - 120000) / 1000;
+    const futureSec = (Date.now() + 60000) / 1000;
+    utimesSync(legacyZst, pastSec, pastSec);
+    utimesSync(newZst, futureSec, futureSec);
+
+    const zstStorage = join(testDir, 'zst-rollup.json');
+    writeFileSync(zstStorage, JSON.stringify({
+      schemaVersion: 1,
+      sourcesVersion: SOURCES_VERSION,
+      timezone: 'Asia/Shanghai',
+      files: {},
+      days: { [chunkDate]: { 'gpt-6.3-astra': 500 } },
+      zstTrackingStartedAt: cutoffIso,
+      backfillComplete: true,
+    }));
+    const zstEngine = new TokenRollupEngine({ baseDir: testDir, sessionsDir: zstSessionsDir, storagePath: zstStorage });
+    zstEngine.enabled = true;
+    zstEngine.load();
+    await zstEngine.scanFileIncremental(legacyZst);
+    assert.equal(zstEngine.data.days[chunkDate]['gpt-6.3-astra'], 500, 'legacy .jsonl.zst before cutoff must NOT be double-counted');
+    assert.equal(zstEngine.data.files[legacyZst].seededFromLegacyRollup, true);
+    await zstEngine.scanFileIncremental(newZst);
+    assert.equal(zstEngine.data.days[chunkDate]['gpt-6.3-astra'], 750, 'new .jsonl.zst after cutoff must be scanned');
+
+    // Legacy rollup without zstTrackingStartedAt gets cutoff stamped on load
+    const legacyNoFlagStorage = join(testDir, 'legacy-no-flag.json');
+    writeFileSync(legacyNoFlagStorage, JSON.stringify({
+      schemaVersion: 1,
+      sourcesVersion: SOURCES_VERSION,
+      timezone: 'Asia/Shanghai',
+      files: {},
+      days: { [chunkDate]: { 'gpt-6.3-astra': 500 } },
+      backfillComplete: true,
+    }));
+    const upgradedEngine = new TokenRollupEngine({ baseDir: testDir, sessionsDir: zstSessionsDir, storagePath: legacyNoFlagStorage });
+    upgradedEngine.load();
+    assert.ok(typeof upgradedEngine.data.zstTrackingStartedAt === 'string', 'upgrade of non-empty legacy rollup must stamp zstTrackingStartedAt');
+
+    // pruneOldDays keeps .jsonl cursor if .jsonl.zst exists, and scanZstdRolloutFile migrates cursor without re-counting
+    const migratedZst = join(zstSessionsDir, 'rollout-migrated.jsonl.zst');
+    const migratedJsonl = migratedZst.slice(0, -4);
+    writeFileSync(migratedZst, mkZstLines(300));
+    upgradedEngine.enabled = true;
+    upgradedEngine.data.files[migratedJsonl] = { inode: 777, offset: 50, lastTotal: 400, currentModel: 'gpt-6.3-astra', hasTokenCount: true };
+    upgradedEngine.pruneOldDays();
+    assert.ok(upgradedEngine.data.files[migratedJsonl], 'pruneOldDays must retain .jsonl cursor while .jsonl.zst sibling exists');
+    await upgradedEngine.scanFileIncremental(migratedZst);
+    assert.equal(upgradedEngine.data.files[migratedJsonl], undefined, 'cursor migrated from .jsonl to .jsonl.zst');
+    assert.equal(upgradedEngine.data.files[migratedZst].lastTotal, 400);
+    assert.equal(upgradedEngine.data.days[chunkDate]['gpt-6.3-astra'], 500, 'migrated .jsonl -> .jsonl.zst must NOT be double-counted');
+  }
+
+  // 测试动态 Antigravity User-Agent 版本读取与兜底
+  const mockPlist = join(testDir, 'Info.plist');
+  writeFileSync(mockPlist, '<plist><dict><key>CFBundleShortVersionString</key><string>2.99.4</string></dict></plist>');
+  assert.equal(getAntigravityAppVersion(mockPlist), '2.99.4');
+  assert.match(getAntigravityUserAgent(mockPlist), /^antigravity\/hub\/2\.99\.4 /);
+  assert.equal(getAntigravityAppVersion(join(testDir, 'missing.plist')), DEFAULT_ANTIGRAVITY_VERSION);
+
+  // 测试 timezone 变更重置时保留 sourcesVersion（使用临时目录，绝不触碰真实用户 rollup）
+  const coord = new ExtendedUsageCoordinator({
+    settings: { timezone: 'Asia/Shanghai', enableTokenUsage: false },
+    tokens: { baseDir: testDir, storagePath: join(testDir, 'coord-rollup.json'), sessionsDir: join(testDir, 'empty-s3') },
+  });
+  coord.updateSettings({ timezone: 'UTC', enableTokenUsage: false });
+  assert.equal(coord.tokenEngine.data.sourcesVersion, SOURCES_VERSION);
 
   // 测试冷热分层扫描与异步原子保存 (saveAsync)
   const coldFile = join(testDir, 'cold-session.jsonl');

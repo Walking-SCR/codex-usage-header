@@ -23,6 +23,10 @@ assert.deepEqual(selectUsageTargets([
   { type: 'page', title: 'Claude', url: 'https://claude.ai/new', webSocketDebuggerUrl: 'ws://claude-main' },
   { type: 'page', title: 'Claude Settings', url: 'https://claude.ai/settings', webSocketDebuggerUrl: 'ws://claude-settings' },
   { type: 'page', title: 'Antigravity IDE', url: 'vscode-file://vscode-app/Applications/Antigravity.app/workbench.html', webSocketDebuggerUrl: 'ws://ag-ide' },
+  { type: 'page', title: 'Antigravity Browser Stream', url: 'agy-browser-stream://session/1', webSocketDebuggerUrl: 'ws://ag-stream' },
+  { type: 'page', title: 'Antigravity MCP App', url: 'agy-mcp-app://widget/main', webSocketDebuggerUrl: 'ws://ag-mcp' },
+  { type: 'page', title: 'Capture', url: 'https://antigravity.local/capture', webSocketDebuggerUrl: 'ws://ag-capture' },
+  { type: 'page', title: 'Permission Guide', url: 'https://antigravity.local/permissionGuide', webSocketDebuggerUrl: 'ws://ag-perm' },
 ]).map(target => target.title), ['Main', 'Work', 'Work HTML', 'Claude', 'Antigravity IDE']);
 
 const unusedPort = 65534;

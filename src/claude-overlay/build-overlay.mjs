@@ -185,11 +185,15 @@ const html = `<!doctype html>
       if (isDark) {
         root.classList.add('dark');
         root.classList.remove('light');
+        root.dataset.theme = 'dark';
       } else {
         root.classList.remove('dark');
         root.classList.add('light');
+        root.dataset.theme = 'light';
       }
+      window.__codexUsageHeaderRelayout?.();
       window.__codexUsageHeaderRemount?.();
+      checkAndNotify();
     };
 
     window.__updateFromStatusFile = function(data) {

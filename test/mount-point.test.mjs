@@ -82,7 +82,8 @@ function makeEnv(buttons, { title = '' } = {}) {
   const fakeGetComputedStyle = el => ({ display: el._display || 'block', visibility: 'visible', opacity: '1' });
   const factory = new Function(
     'document', 'window', 'getComputedStyle',
-    `${logicBlock}\nreturn { resolveMountPoint, validateActionAnchor };`
+    `const HOST_TAG = 'codex-usage-header-host';
+${logicBlock}\nreturn { resolveMountPoint, validateActionAnchor };`
   );
   return factory(fakeDocument, fakeWindow, fakeGetComputedStyle);
 }
@@ -375,7 +376,8 @@ for (const label of ['新聊天 (⌘N)', '新标签页 (⌘T)', '新建标签页
   const fakeStyle = el => ({ display: el._display || 'block', visibility: 'visible', opacity: '1' });
   const { resolveMountPoint } = new Function(
     'document', 'window', 'getComputedStyle',
-    `${logicBlock}\nreturn { resolveMountPoint };`
+    `const HOST_TAG = 'codex-usage-header-host';
+${logicBlock}\nreturn { resolveMountPoint };`
   )(fakeDoc, fakeWin, fakeStyle);
   const extPoint = resolveMountPoint(fakeDoc);
   assert.ok(extPoint, 'Claude / Antigravity 客户端应解析出顶栏浮动挂载点');
@@ -398,7 +400,8 @@ for (const label of ['新聊天 (⌘N)', '新标签页 (⌘T)', '新建标签页
   const fakeLoc = { href: 'app://-/index.html' };
   const { resolveMountPoint } = new Function(
     'document', 'window', 'getComputedStyle', 'location',
-    `${logicBlock}\nreturn { resolveMountPoint };`
+    `const HOST_TAG = 'codex-usage-header-host';
+${logicBlock}\nreturn { resolveMountPoint };`
   )(fakeDoc, fakeWin, fakeStyle, fakeLoc);
   const skeletonPoint = resolveMountPoint(fakeDoc);
   assert.ok(skeletonPoint, 'Codex 骨架屏阶段应抢先解析出右上角挂载点');
@@ -438,3 +441,124 @@ assert.match(source, /healthTimer = setInterval/);
 assert.match(source, /ensureMounted\.attempt = 0/);
 
 console.log('✓ Mount Point Root Cause tests passed!');
+
+// Retained pages keep their layout dimensions even while inert.
+{
+  const headers = [0, 1].map(() => makeEl({ tag: 'header', rect: makeRect({ width: 1440, height: 46 }) }));
+  let active = 1;
+  headers.forEach((el, i) => { el.checkVisibility = () => i === active; });
+  const doc = { querySelectorAll: selector => selector === 'header' ? headers : [] };
+  const { resolveMountPoint } = makeEnv([]);
+  assert.equal(resolveMountPoint(doc).header, headers[1]);
+  active = 0;
+  assert.equal(resolveMountPoint(doc).header, headers[0]);
+}
+
+// Re-resolving Antigravity must not insert the capsule before itself.
+{
+  const host = { matches: s => s === 'codex-usage-header-host' };
+  const action = { matches: () => false };
+  const group = makeEl();
+  group.children = [host, action];
+  const doc = { querySelector: s => s.includes('agy-layout-vars') ? group : null };
+  assert.equal(makeEnv([]).resolveMountPoint(doc).reference, action);
+}
+
+// New shell wraps all right-hand actions in one group.
+{
+  const group = makeEl({ rect: makeRect({ left: 1332, width: 100 }) });
+  group.querySelector = () => makeEl({ tag: 'button' });
+  const toolbar = makeEl({ rect: makeRect({ left: 240, width: 1192 }) });
+  toolbar.firstElementChild = makeEl();
+  toolbar.lastElementChild = group;
+  toolbar.closest = s => s === '[data-app-shell-main-titlebar]' ? toolbar : null;
+  const doc = { querySelectorAll: s => s.includes('header-toolbar') ? [toolbar] : [] };
+  const point = makeEnv([]).resolveMountPoint(doc);
+  assert.equal(point.container, toolbar);
+  assert.equal(point.reference, group);
+  assert.equal(point.placement, 'chat');
+}
+
+// Codex 26.1218 Root Cause A: Tailwind CSS var class [--sidebar-...] on root shell or button must NOT reject real header buttons.
+{
+  const shareBtn = makeEl({
+    tag: 'button',
+    rect: makeRect({ top: 9, left: 1334, width: 28, height: 28 }),
+    attrs: { 'aria-label': '分享', class: 'Button-hF5IbA browser:[--sidebar-icon-color:red]' },
+  });
+  shareBtn.className = shareBtn._attrs.class;
+  const capsuleGroup = makeEl({
+    rect: makeRect({ top: 6, left: 1332, width: 98, height: 34 }),
+    children: [shareBtn],
+  });
+  capsuleGroup.className = 'capsule-uG_Zor group-lJOwIE shrink-0';
+  const rightGroup = makeEl({
+    rect: makeRect({ top: 6, left: 1332, width: 100, height: 34 }),
+    children: [capsuleGroup],
+  });
+  rightGroup.className = 'ms-auto flex items-center justify-end shrink-0 gap-toolbar-action';
+  const header = makeEl({
+    tag: 'header',
+    rect: makeRect({ top: 0, left: 0, width: 1440, height: 46 }),
+    children: [rightGroup],
+  });
+  const appShellRoot = makeEl({
+    rect: makeRect({ top: 0, left: 0, width: 1440, height: 900 }),
+    children: [header],
+  });
+  appShellRoot.className = 'h-full w-full [--sidebar-navigation-header-height:var(--height-toolbar)]';
+  const { resolveMountPoint, validateActionAnchor } = makeEnv([shareBtn]);
+  const pt = validateActionAnchor(shareBtn, false);
+  assert.ok(pt, 'Tailwind [--sidebar-...] CSS var class must NOT reject real header buttons');
+  // Root Cause C: must unwrap out of capsule-* into ms-auto/justify-end parent.
+  assert.equal(pt.container, rightGroup, 'Host must be inserted in ms-auto/justify-end container');
+  assert.equal(pt.reference, capsuleGroup, 'Host must be inserted BEFORE capsule-* group, not inside it');
+  const resolved = resolveMountPoint();
+  assert.ok(resolved);
+  assert.equal(resolved.reference, capsuleGroup);
+}
+
+// Codex 26.1218 Root Cause B: fallback visibility check catches visibility:hidden ancestor even without checkVisibility,
+// and Tier 6 prefers visible header containing [data-app-shell-header-toolbar="true"].
+{
+  const hiddenHeader = makeEl({ tag: 'header', rect: makeRect({ width: 1440, height: 46 }) });
+  const hiddenParent = makeEl({ rect: makeRect({ width: 1440, height: 900 }), children: [hiddenHeader] });
+  hiddenParent._vis = 'hidden';
+  const realHeader = makeEl({ tag: 'header', rect: makeRect({ width: 1440, height: 46 }) });
+  realHeader.querySelector = s => s.includes('data-app-shell-header-toolbar') ? makeEl() : null;
+  const plainHeader = makeEl({ tag: 'header', rect: makeRect({ width: 1440, height: 46 }) });
+  plainHeader.querySelector = () => null;
+  const fakeDoc = {
+    title: '',
+    querySelectorAll: s => (s === 'header' ? [hiddenHeader, plainHeader, realHeader] : []),
+  };
+  const fakeWin = { innerWidth: 1440 };
+  const fakeStyle = el => ({ display: el._display || 'block', visibility: el._vis || 'visible', opacity: '1' });
+  const { resolveMountPoint } = new Function(
+    'document', 'window', 'getComputedStyle',
+    `const HOST_TAG = 'codex-usage-header-host';\n${logicBlock}\nreturn { resolveMountPoint };`,
+  )(fakeDoc, fakeWin, fakeStyle);
+  assert.equal(resolveMountPoint(fakeDoc).header, realHeader, 'Tier 6 must skip visibility:hidden header and prefer header with shell toolbar');
+}
+
+// Antigravity Track A fallback when .agy-layout-vars.justify-end changes.
+{
+  const action = makeEl({ rect: makeRect({ top: 6, left: 1320, width: 100, height: 32 }) });
+  action.children = [{ matches: () => false }];
+  const titlebar = makeEl({ rect: makeRect({ top: 0, left: 0, width: 1440, height: 40 }), children: [action] });
+  action.closest = s => (s.includes('@container/titlebar') ? titlebar : null);
+  const doc = {
+    title: 'Antigravity',
+    body: makeEl({ tag: 'body', rect: makeRect({ width: 1440, height: 900 }) }),
+    querySelector: s => (s.includes('@container/titlebar') ? action : null),
+    querySelectorAll: () => [],
+  };
+  const pt = makeEnv([], { title: 'Antigravity' }).resolveMountPoint(doc);
+  assert.ok(pt);
+  assert.equal(pt.placement, 'antigravity');
+  assert.equal(pt.container, action);
+}
+
+// Regression: mountCapsule migrates host out of hidden/inert ancestor.
+assert.match(source, /const hostHidden = Boolean\(existing\.closest\?\.\('\[hidden\],\[inert\],\[aria-hidden="true"\]'\)\) \|\| !isVisible\(existing\);/);
+console.log('✓ Codex 26.1218 & Antigravity P0 mount-point regression tests passed!');

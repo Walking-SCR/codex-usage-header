@@ -135,6 +135,12 @@ assert.match(source, /failover-toggle-btn/);
 assert.match(source, /renderFailoverToggleButton/);
 assert.match(source, /failover-tooltip/);
 assert.match(source, /toggleFailoverMode/);
+assert.match(source, /ordinaryUsageAllowed:/);
+assert.match(source, /spendControlReached:/);
+assert.match(source, /rateLimitReachedType:/);
+for (const profileKey of ['neon', 'carbon', 'helium', 'hydrogen', 'orchestrator']) {
+  assert.match(source, new RegExp(`id\\.includes\\('${profileKey}'\\)`), `getModelProfile must handle ${profileKey}`);
+}
 const failoverMarkupIndex = source.indexOf("+ renderFailoverToggleButton(dark, isZh)");
 const refreshMarkupIndex = source.indexOf("+ '<button type=\"button\" class=\"quota-icon-btn card-refresh state-' + refreshState");
 assert.ok(failoverMarkupIndex >= 0 && refreshMarkupIndex > failoverMarkupIndex, '切换按钮应紧邻刷新按钮之前');

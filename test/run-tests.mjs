@@ -24,6 +24,7 @@
   'refresh-contract.test.mjs',
   'extended-tokens.test.mjs',
   'extended-gemini.test.mjs',
+  'management-api-compat.test.mjs',
   'extended-coordinator.test.mjs',
   'native-command-binding.test.mjs',
   'stage-three-ux.test.mjs',

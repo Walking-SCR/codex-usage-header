@@ -9,7 +9,7 @@ import { AppServerClient } from './account-client.mjs';
 import { ExtendedUsageCoordinator } from './extended-usage.mjs';
 import { triggerRebalance } from './dynamic-priority-adapter.mjs';
 import { readFailoverStatus, triggerToggleFailoverMode } from './failover-mode-adapter.mjs';
-import { evaluateInTarget, fetchCdpTargets, fetchAllCdpTargets, DEFAULT_CDP_PORTS, launchAndInject, selectUsageTargets, subscribeToCdpBinding, ensureClaudeOverlayHelper, findUninstrumentedCodexProcessesAsync, autoRelaunchCodexWithCdp } from './launcher.mjs';
+import { evaluateInTarget, fetchCdpTargets, fetchAllCdpTargets, DEFAULT_CDP_PORTS, CLIENT_PORT_MAP, launchAndInject, selectUsageTargets, subscribeToCdpBinding, ensureClaudeOverlayHelper, findUninstrumentedCodexProcessesAsync, autoRelaunchCodexWithCdp } from './launcher.mjs';
 import { acquireMonitorLock, releaseMonitorLock, monitorCodeHash, MONITOR_LOCK_PATH } from './monitor-lock.mjs';
 import { getDataDir, getSettingsPath, getSkillPath } from './platform-paths.mjs';
 
@@ -201,6 +201,51 @@ async function pushCommandAck(target, ack) {
     `window.__codexUsageHeaderSetCommandAck__?.(${serialized})`);
 }
 
+export function detectActiveCdpClients(validItems = []) {
+  const active = new Set();
+  for (const item of validItems) {
+    const target = item?.target || item;
+    if (!target) continue;
+    if (item?.state && item.state.mounted === false) continue;
+    try {
+      const url = new URL(target.url || '');
+      if (url.protocol === 'app:' && url.hostname === '-') {
+        active.add('codex');
+        continue;
+      }
+      if (url.protocol === 'https:' && (url.hostname === 'claude.ai' || url.hostname.endsWith('.claude.ai'))) {
+        active.add('claude');
+        continue;
+      }
+      const combined = `${target.title || ''} ${target.url || ''}`.toLowerCase();
+      if (url.protocol === 'vscode-file:'
+        || target._cdpPort === CLIENT_PORT_MAP.antigravity
+        || /antigravity|workbench|jetski/i.test(combined)) {
+        active.add('antigravity');
+        continue;
+      }
+    } catch { /* ignore malformed target url */ }
+    if (target._cdpPort === CLIENT_PORT_MAP.codex) active.add('codex');
+    else if (target._cdpPort === CLIENT_PORT_MAP.claude) active.add('claude');
+    else if (target._cdpPort === CLIENT_PORT_MAP.antigravity) active.add('antigravity');
+  }
+  return [...active].sort();
+}
+
+function writeLiveStatusFile({ codex, extended, activeCdpClients }) {
+  try {
+    mkdirSync(dirname(LIVE_STATUS_PATH), { recursive: true });
+    const tmpPath = `${LIVE_STATUS_PATH}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, JSON.stringify({
+      updatedAt: Date.now(),
+      activeCdpClients: Array.isArray(activeCdpClients) ? activeCdpClients : [],
+      codex,
+      extended,
+    }), { mode: 0o600 });
+    renameSync(tmpPath, LIVE_STATUS_PATH);
+  } catch { /* ignore status write error */ }
+}
+
 export function parseNativeCommand(payload, target) {
   if (typeof payload !== 'string' || Buffer.byteLength(payload, 'utf8') > 16 * 1024) return null;
   let message;
@@ -281,6 +326,7 @@ async function run(cdpPort) {
     const deliveredCodexRevision = new Map();
     const verifiedMountedAt = new Map();
     let lastExtendedSignature = '';
+    let lastActiveCdpClientsKey = '';
     let cachedExtendedSnapshot = null;
     let lastExtendedSnapshotAt = 0;
     let snapshotBuiltForRevision = -1;
@@ -429,7 +475,14 @@ async function run(cdpPort) {
       try { targets = selectUsageTargets(await fetchAllCdpTargets(watchedPorts)); } catch { targets = []; }
       codexCdpConnected = targets.some(target => target._cdpPort === cdpPort);
       if (!codexCdpConnected) checkCodexAutoAttach();
-      if (targets.length === 0) { await waitForMonitor(autoRelaunchInFlight ? 300 : TARGET_DISCOVERY_RETRY_MS); continue; }
+      if (targets.length === 0) {
+        if (lastActiveCdpClientsKey !== '') {
+          lastActiveCdpClientsKey = '';
+          writeLiveStatusFile({ codex: latestCodexUsage, extended: cachedExtendedSnapshot, activeCdpClients: [] });
+        }
+        await waitForMonitor(autoRelaunchInFlight ? 300 : TARGET_DISCOVERY_RETRY_MS);
+        continue;
+      }
       const activeTargetKeys = new Set(targets.map(target => target.id || target.webSocketDebuggerUrl));
       for (const [key, unsubscribe] of bindingSubscriptions) {
         if (activeTargetKeys.has(key)) continue;
@@ -714,6 +767,9 @@ async function run(cdpPort) {
         }).map(promise => promise.catch(() => {})));
       }
 
+      const activeCdpClients = detectActiveCdpClients(valid);
+      const activeCdpClientsKey = activeCdpClients.join(',');
+      const cdpClientsChanged = activeCdpClientsKey !== lastActiveCdpClientsKey;
       const currentFailover = readFailoverStatus();
       const failoverChanged = cachedExtendedSnapshot && (
         currentFailover?.mode !== cachedExtendedSnapshot.failover?.mode
@@ -722,6 +778,7 @@ async function run(cdpPort) {
       if (!cachedExtendedSnapshot
         || snapshotBuiltForRevision !== extendedRevision
         || failoverChanged
+        || cdpClientsChanged
         || Date.now() - lastExtendedSnapshotAt >= 15000) {
         const nextSnapshot = extendedCoordinator.getSnapshot();
         nextSnapshot.failover = currentFailover;
@@ -748,19 +805,17 @@ async function run(cdpPort) {
             return [range, value?.total, (value?.items || []).map(item => [item.key, item.tokens, (item.models || []).map(model => [model.id, model.tokens])])];
           })],
         });
-        if (extendedSignature !== lastExtendedSignature) {
-          lastExtendedSignature = extendedSignature;
-          extendedRevision += 1;
-          try {
-            mkdirSync(dirname(LIVE_STATUS_PATH), { recursive: true });
-            const tmpPath = `${LIVE_STATUS_PATH}.tmp.${process.pid}`;
-            writeFileSync(tmpPath, JSON.stringify({
-              updatedAt: Date.now(),
-              codex: latestCodexUsage,
-              extended: nextSnapshot,
-            }), { mode: 0o600 });
-            renameSync(tmpPath, LIVE_STATUS_PATH);
-          } catch { /* ignore status write error */ }
+        if (extendedSignature !== lastExtendedSignature || cdpClientsChanged) {
+          if (extendedSignature !== lastExtendedSignature) {
+            lastExtendedSignature = extendedSignature;
+            extendedRevision += 1;
+          }
+          lastActiveCdpClientsKey = activeCdpClientsKey;
+          writeLiveStatusFile({
+            codex: latestCodexUsage,
+            extended: nextSnapshot,
+            activeCdpClients,
+          });
         }
         cachedExtendedSnapshot = nextSnapshot;
         lastExtendedSnapshotAt = Date.now();

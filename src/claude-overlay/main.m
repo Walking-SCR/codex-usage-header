@@ -152,6 +152,69 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     return nil;
 }
 
+static NSString * const kClaudeBundleId = @"com.anthropic.claudefordesktop";
+static NSString * const kAntigravityBundleId = @"com.google.antigravity";
+
+static BOOL parseCssColorIsDark(NSString *rawColor, BOOL *outValid) {
+    if (outValid) *outValid = NO;
+    if (![rawColor isKindOfClass:[NSString class]]) return NO;
+    NSString *s = [[rawColor stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (s.length == 0) return NO;
+
+    double r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+    BOOL parsed = NO;
+
+    if ([s hasPrefix:@"#"]) {
+        NSString *hex = [s substringFromIndex:1];
+        NSCharacterSet *nonHex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+        if ([hex rangeOfCharacterFromSet:nonHex].location == NSNotFound) {
+            if (hex.length == 3) {
+                unsigned int rv = 0, gv = 0, bv = 0;
+                if (sscanf(hex.UTF8String, "%1x%1x%1x", &rv, &gv, &bv) == 3) {
+                    r = rv * 17.0;
+                    g = gv * 17.0;
+                    b = bv * 17.0;
+                    parsed = YES;
+                }
+            } else if (hex.length == 6 || hex.length == 8) {
+                unsigned int rv = 0, gv = 0, bv = 0, av = 255;
+                int matched = (hex.length == 6)
+                    ? sscanf(hex.UTF8String, "%2x%2x%2x", &rv, &gv, &bv)
+                    : sscanf(hex.UTF8String, "%2x%2x%2x%2x", &rv, &gv, &bv, &av);
+                if ((hex.length == 6 && matched == 3) || (hex.length == 8 && matched == 4)) {
+                    r = (double)rv;
+                    g = (double)gv;
+                    b = (double)bv;
+                    a = (double)av / 255.0;
+                    parsed = YES;
+                }
+            }
+        }
+    } else if ([s hasPrefix:@"rgb("] || [s hasPrefix:@"rgba("]) {
+        double rr = 0.0, gg = 0.0, bb = 0.0, aa = 1.0;
+        if (sscanf(s.UTF8String, "rgba(%lf , %lf , %lf , %lf)", &rr, &gg, &bb, &aa) == 4
+            || sscanf(s.UTF8String, "rgb(%lf , %lf , %lf)", &rr, &gg, &bb) == 3
+            || sscanf(s.UTF8String, "rgb(%lf %lf %lf / %lf)", &rr, &gg, &bb, &aa) == 4
+            || sscanf(s.UTF8String, "rgb(%lf %lf %lf)", &rr, &gg, &bb) == 3) {
+            r = rr;
+            g = gg;
+            b = bb;
+            a = aa;
+            parsed = YES;
+        }
+    }
+
+    if (!parsed || a < 0.05) return NO;
+    double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (outValid) *outValid = YES;
+    return lum < 128.0;
+}
+
+static BOOL isSupportedTargetBundle(NSString *bundleId) {
+    return [bundleId isEqualToString:kClaudeBundleId]
+        || [bundleId isEqualToString:kAntigravityBundleId];
+}
+
 @interface OverlayController : NSObject <WKScriptMessageHandler, WKNavigationDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) WKWebView *webView;
@@ -169,7 +232,21 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 @property (nonatomic, assign) NSInteger mouseOutsideTicks;
 @property (nonatomic, assign) time_t lastStatusMtime;
 @property (nonatomic, assign) time_t lastConfigMtime;
+@property (nonatomic, assign) time_t lastAgyConfigMtime;
+@property (nonatomic, assign) long lastAgyConfigNsec;
+@property (nonatomic, assign) off_t lastAgyConfigSize;
+@property (nonatomic, assign) time_t lastAgyStorageMtime;
+@property (nonatomic, assign) long lastAgyStorageNsec;
+@property (nonatomic, assign) off_t lastAgyStorageSize;
+@property (nonatomic, assign) BOOL lastAgyStorageIsDark;
+@property (nonatomic, assign) BOOL lastAgyStorageValid;
 @property (nonatomic, assign) BOOL lastThemeIsDark;
+@property (nonatomic, assign) BOOL lastAgyThemeIsDark;
+@property (nonatomic, assign) BOOL lastAgyThemeValid;
+@property (nonatomic, copy) NSString *lastThemeBundleId;
+@property (nonatomic, assign) BOOL antigravityCdpActive;
+@property (nonatomic, copy) NSString *activeTargetBundleId;
+@property (nonatomic, copy) NSString *lastTrackedBundleId;
 
 // AXUIElement real-time header anchor cache
 @property (nonatomic, assign) pid_t axEnabledPid;
@@ -199,6 +276,9 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
         CFRelease(_cachedToolbar);
         _cachedToolbar = NULL;
     }
+    [_activeTargetBundleId release];
+    [_lastTrackedBundleId release];
+    [_lastThemeBundleId release];
     [super dealloc];
 }
 
@@ -216,7 +296,21 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
         _lastThemeDetected = -1;
         _lastStatusMtime = 0;
         _lastConfigMtime = 0;
+        _lastAgyConfigMtime = 0;
+        _lastAgyConfigNsec = 0;
+        _lastAgyConfigSize = 0;
+        _lastAgyStorageMtime = 0;
+        _lastAgyStorageNsec = 0;
+        _lastAgyStorageSize = 0;
+        _lastAgyStorageIsDark = NO;
+        _lastAgyStorageValid = NO;
         _lastThemeIsDark = NO;
+        _lastAgyThemeIsDark = NO;
+        _lastAgyThemeValid = NO;
+        _lastThemeBundleId = nil;
+        _antigravityCdpActive = NO;
+        _activeTargetBundleId = nil;
+        _lastTrackedBundleId = nil;
         _axEnabledPid = 0;
         _axPrompted = NO;
         _lastAxScanTime = 0;
@@ -232,11 +326,121 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
         _ldbChatRatio = 1.0;
         [self setupPanelAndWebView];
         [self setupWorkspaceObservers];
-        if ([self isClaudeOrSelfFrontmost]) {
+        if ([self isTargetOrSelfFrontmost]) {
             [self resumeTimers];
         }
     }
     return self;
+}
+
+- (BOOL)detectSystemIsDark {
+    NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+    if (style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame) return YES;
+    return [NSApp.effectiveAppearance.name containsString:@"Dark"];
+}
+
+- (BOOL)detectAntigravityIsDark {
+    // 1. Primary: Antigravity Desktop App 2.43+ persists resolved hubSurfaceBackgroundColor in app_storage.json
+    NSString *appStoragePath = [@"~/Library/Application Support/Antigravity/app_storage.json" stringByExpandingTildeInPath];
+    struct stat ast;
+    if (stat(appStoragePath.fileSystemRepresentation, &ast) == 0) {
+        if (_lastAgyStorageValid
+            && _lastAgyStorageMtime == ast.st_mtimespec.tv_sec
+            && _lastAgyStorageNsec == ast.st_mtimespec.tv_nsec
+            && _lastAgyStorageSize == ast.st_size) {
+            return _lastAgyStorageIsDark;
+        }
+        _lastAgyStorageMtime = ast.st_mtimespec.tv_sec;
+        _lastAgyStorageNsec = ast.st_mtimespec.tv_nsec;
+        _lastAgyStorageSize = ast.st_size;
+        _lastAgyStorageValid = NO;
+        NSData *data = [NSData dataWithContentsOfFile:appStoragePath];
+        if (data) {
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([json isKindOfClass:[NSDictionary class]]) {
+                BOOL colorValid = NO;
+                BOOL colorDark = parseCssColorIsDark(json[@"hubSurfaceBackgroundColor"], &colorValid);
+                if (colorValid) {
+                    _lastAgyStorageIsDark = colorDark;
+                    _lastAgyStorageValid = YES;
+                    return colorDark;
+                }
+                for (NSString *key in @[@"theme", @"colorTheme", @"userThemeMode"]) {
+                    id val = json[key];
+                    if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+                        NSString *lower = [(NSString *)val lowercaseString];
+                        if ([lower containsString:@"dark"]) {
+                            _lastAgyStorageIsDark = YES;
+                            _lastAgyStorageValid = YES;
+                            return YES;
+                        }
+                        if ([lower containsString:@"light"]) {
+                            _lastAgyStorageIsDark = NO;
+                            _lastAgyStorageValid = YES;
+                            return NO;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        _lastAgyStorageValid = NO;
+    }
+
+    // 2. Fallback: Antigravity IDE (VS Code fork) User/settings.json
+    NSString *settingsPath = [@"~/Library/Application Support/Antigravity/User/settings.json" stringByExpandingTildeInPath];
+    struct stat st;
+    if (stat(settingsPath.fileSystemRepresentation, &st) == 0) {
+        if (_lastAgyThemeValid
+            && _lastAgyConfigMtime == st.st_mtimespec.tv_sec
+            && _lastAgyConfigNsec == st.st_mtimespec.tv_nsec
+            && _lastAgyConfigSize == st.st_size) {
+            return _lastAgyThemeIsDark;
+        }
+        _lastAgyConfigMtime = st.st_mtimespec.tv_sec;
+        _lastAgyConfigNsec = st.st_mtimespec.tv_nsec;
+        _lastAgyConfigSize = st.st_size;
+        _lastAgyThemeValid = NO;
+        NSData *data = [NSData dataWithContentsOfFile:settingsPath];
+        if (data) {
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([json isKindOfClass:[NSDictionary class]]) {
+                NSString *theme = json[@"workbench.colorTheme"];
+                if ([theme isKindOfClass:[NSString class]] && theme.length > 0) {
+                    NSString *lower = [theme lowercaseString];
+                    if ([lower containsString:@"light"]) {
+                        _lastAgyThemeIsDark = NO;
+                        _lastAgyThemeValid = YES;
+                        return NO;
+                    }
+                    if ([lower containsString:@"dark"] || [lower containsString:@"night"] || [lower containsString:@"monokai"] || [lower containsString:@"dracula"]) {
+                        _lastAgyThemeIsDark = YES;
+                        _lastAgyThemeValid = YES;
+                        return YES;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Final fallback: macOS system appearance
+    _lastAgyThemeIsDark = [self detectSystemIsDark];
+    _lastAgyThemeValid = NO;
+    return _lastAgyThemeIsDark;
+}
+
+- (NSString *)resolvedActiveTargetBundleId {
+    if (_activeTargetBundleId) return _activeTargetBundleId;
+    NSString *frontBundle = [[[NSWorkspace sharedWorkspace] frontmostApplication] bundleIdentifier];
+    return isSupportedTargetBundle(frontBundle) ? frontBundle : nil;
+}
+
+- (BOOL)detectActiveTargetIsDark {
+    NSString *bundleId = [self resolvedActiveTargetBundleId];
+    if ([bundleId isEqualToString:kAntigravityBundleId]) {
+        return [self detectAntigravityIsDark];
+    }
+    return [self detectClaudeIsDark];
 }
 
 - (BOOL)detectClaudeIsDark {
@@ -310,21 +514,57 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     [_webView loadFileURL:fileUrl allowingReadAccessToURL:accessUrl];
 }
 
-- (BOOL)isClaudeOrSelfFrontmost {
+- (NSString *)frontmostTargetBundleId {
     NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
-    if (!frontApp) return NO;
-    if ([frontApp.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) return YES;
-    if (frontApp.processIdentifier == getpid() && _panel.isVisible) return YES;
+    if (!frontApp) return nil;
+    if (isSupportedTargetBundle(frontApp.bundleIdentifier)) {
+        return frontApp.bundleIdentifier;
+    }
+    if (frontApp.processIdentifier == getpid() && _panel.isVisible && _activeTargetBundleId) {
+        return _activeTargetBundleId;
+    }
+    return nil;
+}
+
+- (BOOL)isTargetOrSelfFrontmost {
+    NSString *bundle = [self frontmostTargetBundleId];
+    if (bundle) {
+        self.activeTargetBundleId = bundle;
+        return YES;
+    }
     return NO;
 }
 
-- (void)hideOverlayAndPause {
+- (BOOL)isClaudeOrSelfFrontmost {
+    return [self isTargetOrSelfFrontmost];
+}
+
+- (void)hidePanelOnly {
     if (_panel.isVisible) [_panel orderOut:nil];
     if (_isExpanded) {
         [_webView evaluateJavaScript:@"window.__codexUsageHeaderDebug__?.hidePopover?.();" completionHandler:nil];
         _isExpanded = NO;
     }
+}
+
+- (void)hideOverlayAndPause {
+    [self hidePanelOnly];
     [self pauseTimers];
+}
+
+- (void)resetTargetTrackingCache {
+    if (_cachedToolbar) {
+        CFRelease(_cachedToolbar);
+        _cachedToolbar = NULL;
+    }
+    _cachedAxValid = NO;
+    _axEnabledPid = 0;
+    _lastAxScanTime = 0;
+    _lastScannedWinBounds = CGRectZero;
+    _lastAvailableWidth = -1.0;
+    _lastClaudeWidth = 0.0;
+    _lastRightInset = -1.0;
+    _lastThemeDetected = -1;
 }
 
 - (void)setupWorkspaceObservers {
@@ -353,9 +593,18 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 
 - (void)workspaceAppDidActivate:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if ([app.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) {
+    if (isSupportedTargetBundle(app.bundleIdentifier)) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL switchedBundle = ![app.bundleIdentifier isEqualToString:_lastTrackedBundleId];
+            if (switchedBundle) {
+                self.lastTrackedBundleId = app.bundleIdentifier;
+                [self resetTargetTrackingCache];
+            }
+            self.activeTargetBundleId = app.bundleIdentifier;
             [self resumeTimers];
+            if (switchedBundle) {
+                [self pollStatusFile];
+            }
             [self updateWindowPosition];
         });
     } else if (app.processIdentifier != getpid()) {
@@ -367,9 +616,9 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 
 - (void)workspaceAppDidDeactivate:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if ([app.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) {
+    if (isSupportedTargetBundle(app.bundleIdentifier)) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![self isClaudeOrSelfFrontmost]) {
+            if (![self isTargetOrSelfFrontmost]) {
                 [self hideOverlayAndPause];
             }
         });
@@ -378,18 +627,20 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 
 - (void)workspaceAppDidHide:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if ([app.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) {
+    if (isSupportedTargetBundle(app.bundleIdentifier)) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self hideOverlayAndPause];
+            if (![self isTargetOrSelfFrontmost]) {
+                [self hideOverlayAndPause];
+            }
         });
     }
 }
 
 - (void)workspaceAppDidUnhide:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if ([app.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) {
+    if (isSupportedTargetBundle(app.bundleIdentifier)) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ([self isClaudeOrSelfFrontmost]) {
+            if ([self isTargetOrSelfFrontmost]) {
                 [self resumeTimers];
                 [self updateWindowPosition];
             }
@@ -399,15 +650,16 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 
 - (void)workspaceAppDidTerminate:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if ([app.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) {
+    if (isSupportedTargetBundle(app.bundleIdentifier)) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (_cachedToolbar) {
-                CFRelease(_cachedToolbar);
-                _cachedToolbar = NULL;
+            if ([app.bundleIdentifier isEqualToString:_lastTrackedBundleId] || [app.bundleIdentifier isEqualToString:_activeTargetBundleId]) {
+                [self resetTargetTrackingCache];
+                self.activeTargetBundleId = nil;
+                self.lastTrackedBundleId = nil;
             }
-            _cachedAxValid = NO;
-            _axEnabledPid = 0;
-            [self hideOverlayAndPause];
+            if (![self isTargetOrSelfFrontmost]) {
+                [self hideOverlayAndPause];
+            }
         });
     }
 }
@@ -487,7 +739,12 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 }
 
 - (void)pollStatusFile {
-    BOOL isDark = [self detectClaudeIsDark];
+    NSString *themeBundle = [self resolvedActiveTargetBundleId];
+    if (themeBundle && ![themeBundle isEqualToString:_lastThemeBundleId]) {
+        self.lastThemeBundleId = themeBundle;
+        _lastThemeDetected = -1;
+    }
+    BOOL isDark = [self detectActiveTargetIsDark];
     if (_lastThemeDetected != (isDark ? 1 : 0)) {
         _lastThemeDetected = (isDark ? 1 : 0);
         NSString *themeJs = [NSString stringWithFormat:@"window.__setTheme && window.__setTheme(%@);", isDark ? @"true" : @"false"];
@@ -496,12 +753,43 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
 
     NSString *statusPath = [@"~/Library/Application Support/Codex Quota Header/live-status.json" stringByExpandingTildeInPath];
     struct stat st;
-    if (stat(statusPath.fileSystemRepresentation, &st) != 0) return;
+    if (stat(statusPath.fileSystemRepresentation, &st) != 0) {
+        _antigravityCdpActive = NO;
+        return;
+    }
     if (st.st_mtime == _lastStatusMtime && _lastStatusMtime > 0) return;
 
     NSData *data = [NSData dataWithContentsOfFile:statusPath];
     if (!data) return;
     _lastStatusMtime = st.st_mtime;
+
+    BOOL nextAgyCdpActive = NO;
+    NSDictionary *parsedObj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([parsedObj isKindOfClass:[NSDictionary class]]) {
+        NSArray *activeClients = parsedObj[@"activeCdpClients"];
+        if ([activeClients isKindOfClass:[NSArray class]]) {
+            for (id item in activeClients) {
+                if ([item isKindOfClass:[NSString class]] && [item isEqualToString:@"antigravity"]) {
+                    nextAgyCdpActive = YES;
+                    break;
+                }
+            }
+        }
+    }
+    BOOL cdpStateChanged = (nextAgyCdpActive != _antigravityCdpActive);
+    _antigravityCdpActive = nextAgyCdpActive;
+    if (cdpStateChanged && [_activeTargetBundleId isEqualToString:kAntigravityBundleId]) {
+        if (_antigravityCdpActive) {
+            [self hidePanelOnly];
+            if (_trackingTimer) {
+                [_trackingTimer invalidate];
+                _trackingTimer = nil;
+            }
+        } else {
+            [self resumeTimers];
+            [self updateWindowPosition];
+        }
+    }
 
     NSString *content = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
     if (content && ![content isEqualToString:_lastStatusJson]) {
@@ -833,22 +1121,136 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     return NO;
 }
 
+- (BOOL)scanAntigravityHeaderViaAX:(pid_t)agyPid winBounds:(CGRect)winBounds {
+    if (!AXIsProcessTrusted()) {
+        _cachedAxValid = NO;
+        return NO;
+    }
+
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval minScanInterval = (now < _activeResizeUntil) ? 0.08 : 0.25;
+    if (_cachedAxValid && (now - _lastAxScanTime) < minScanInterval && CGRectEqualToRect(winBounds, _lastScannedWinBounds)) {
+        return YES;
+    }
+    _lastAxScanTime = now;
+    _lastScannedWinBounds = winBounds;
+
+    AXUIElementRef axApp = AXUIElementCreateApplication(agyPid);
+    if (!axApp) return NO;
+    if (_axEnabledPid != agyPid) {
+        AXUIElementSetAttributeValue(axApp, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        _axEnabledPid = agyPid;
+    }
+
+    CFTypeRef winRef = NULL;
+    if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &winRef) != kAXErrorSuccess || !winRef) {
+        AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winRef);
+    }
+    if (!winRef) {
+        CFTypeRef winsRef = NULL;
+        if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+            NSArray *wins = (__bridge NSArray *)winsRef;
+            if (wins.count > 0) winRef = CFRetain((__bridge CFTypeRef)wins[0]);
+            CFRelease(winsRef);
+        }
+    }
+    CFRelease(axApp);
+    if (!winRef) {
+        _cachedAxValid = NO;
+        return NO;
+    }
+
+    CGFloat headerTop = winBounds.origin.y - 4.0;
+    CGFloat headerBottom = winBounds.origin.y + 48.0;
+    CGFloat rightEdge = CGRectGetMaxX(winBounds);
+    CGFloat minBtnX = rightEdge - 320.0;
+    CGFloat bestLeftX = rightEdge;
+    CGFloat centerSum = 0.0;
+    NSInteger count = 0;
+
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:@{@"el": (__bridge id)winRef, @"depth": @0}];
+    CFRelease(winRef);
+
+    NSInteger visited = 0;
+    while (stack.count > 0 && visited < 380) {
+        NSDictionary *node = stack.lastObject;
+        [stack removeLastObject];
+        AXUIElementRef el = (__bridge AXUIElementRef)node[@"el"];
+        NSInteger depth = [node[@"depth"] integerValue];
+        visited++;
+
+        CGRect rect = CGRectZero;
+        BOOL hasRect = axGetRect(el, &rect);
+        if (hasRect && rect.size.width > 0 && rect.size.height > 0) {
+            if (rect.origin.y > headerBottom || CGRectGetMaxY(rect) < headerTop) continue;
+        }
+
+        NSString *role = axCopyStringAttr(el, kAXRoleAttribute);
+        if (([role isEqualToString:@"AXButton"] || [role isEqualToString:@"AXCheckBox"] || [role isEqualToString:@"AXMenuButton"])
+            && hasRect && rect.size.width >= 14.0 && rect.size.width <= 120.0 && rect.size.height >= 14.0 && rect.size.height <= 42.0
+            && rect.origin.x >= minBtnX && rect.origin.x < rightEdge - 2.0
+            && rect.origin.y >= headerTop && CGRectGetMaxY(rect) <= headerBottom) {
+            if (rect.origin.x < bestLeftX) bestLeftX = rect.origin.x;
+            centerSum += CGRectGetMidY(rect) - winBounds.origin.y;
+            count++;
+        }
+
+        if (depth < 32) {
+            CFTypeRef childrenRef = NULL;
+            if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess && childrenRef) {
+                NSArray *children = (__bridge NSArray *)childrenRef;
+                for (NSInteger idx = (NSInteger)children.count - 1; idx >= 0; idx--) {
+                    [stack addObject:@{@"el": children[idx], @"depth": @(depth + 1)}];
+                }
+                CFRelease(childrenRef);
+            }
+        }
+    }
+
+    if (count > 0 && bestLeftX < rightEdge) {
+        _cachedAxAnchorRightX = bestLeftX - 8.0;
+        _cachedAxAvailableGap = MAX(80.0, (_cachedAxAnchorRightX - winBounds.origin.x) - 360.0);
+        _cachedAxToolbarMidY = MAX(14.0, MIN(28.0, centerSum / (CGFloat)count));
+        _cachedAxValid = YES;
+        return YES;
+    }
+
+    _cachedAxValid = NO;
+    return NO;
+}
+
 - (void)updateWindowPosition {
-    if (![self isClaudeOrSelfFrontmost]) {
+    if (![self isTargetOrSelfFrontmost]) {
         [self hideOverlayAndPause];
         return;
     }
 
+    NSString *bundleId = _activeTargetBundleId;
+    BOOL isAntigravity = [bundleId isEqualToString:kAntigravityBundleId];
+    if (![bundleId isEqualToString:_lastTrackedBundleId]) {
+        self.lastTrackedBundleId = bundleId;
+        [self resetTargetTrackingCache];
+    }
+
+    if (isAntigravity && _antigravityCdpActive) {
+        [self hidePanelOnly];
+        if (_trackingTimer) {
+            [_trackingTimer invalidate];
+            _trackingTimer = nil;
+        }
+        return;
+    }
+
     NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
-    NSRunningApplication *claudeApp = nil;
+    NSRunningApplication *targetApp = nil;
     for (NSRunningApplication *app in apps) {
-        if ([app.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"]) {
-            claudeApp = app;
+        if ([app.bundleIdentifier isEqualToString:bundleId]) {
+            targetApp = app;
             break;
         }
     }
 
-    if (!claudeApp || claudeApp.isHidden) {
+    if (!targetApp || targetApp.isHidden) {
         [self hideOverlayAndPause];
         return;
     }
@@ -856,12 +1258,12 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
     if (!windowList) return;
 
-    CGRect mainClaudeBounds = CGRectZero;
+    CGRect mainTargetBounds = CGRectZero;
     CGFloat maxArea = 0;
     BOOL found = NO;
 
     for (NSDictionary *info in (__bridge NSArray *)windowList) {
-        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == claudeApp.processIdentifier) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == targetApp.processIdentifier) {
             int layer = [info[(__bridge NSString *)kCGWindowLayer] intValue];
             if (layer != 0) continue;
 
@@ -871,7 +1273,7 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
             CGFloat area = w * h;
             if (area > maxArea && w >= 500 && h >= 300) {
                 maxArea = area;
-                mainClaudeBounds = CGRectMake([bounds[@"X"] doubleValue],
+                mainTargetBounds = CGRectMake([bounds[@"X"] doubleValue],
                                               [bounds[@"Y"] doubleValue],
                                               w, h);
                 found = YES;
@@ -885,33 +1287,39 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
         return;
     }
 
-    CGFloat claudeW = mainClaudeBounds.size.width;
-    CGFloat anchorRightX = mainClaudeBounds.origin.x + claudeW - 196.0;
-    CGFloat availableGap = MAX(100.0, claudeW - 196.0 - 450.0);
-    CGFloat toolbarMidY = 22.0;
+    CGFloat targetW = mainTargetBounds.size.width;
+    CGFloat anchorRightX = mainTargetBounds.origin.x + targetW - (isAntigravity ? 140.0 : 196.0);
+    CGFloat availableGap = MAX(100.0, targetW - (isAntigravity ? 140.0 : 196.0) - (isAntigravity ? 340.0 : 450.0));
+    CGFloat toolbarMidY = isAntigravity ? 20.0 : 22.0;
 
-    if ([self scanClaudeHeaderViaAX:claudeApp.processIdentifier winBounds:mainClaudeBounds]) {
+    if (isAntigravity) {
+        if ([self scanAntigravityHeaderViaAX:targetApp.processIdentifier winBounds:mainTargetBounds]) {
+            anchorRightX = _cachedAxAnchorRightX;
+            availableGap = _cachedAxAvailableGap;
+            toolbarMidY = _cachedAxToolbarMidY;
+        }
+    } else if ([self scanClaudeHeaderViaAX:targetApp.processIdentifier winBounds:mainTargetBounds]) {
         anchorRightX = _cachedAxAnchorRightX;
         availableGap = _cachedAxAvailableGap;
         toolbarMidY = _cachedAxToolbarMidY;
     } else {
         [self pollLevelDbFallbackLayout];
         CGFloat sidebarW = _ldbSidebarCollapsed ? 0.0 : _ldbSidebarWidth;
-        CGFloat contentW = MAX(320.0, claudeW - sidebarW);
+        CGFloat contentW = MAX(320.0, targetW - sidebarW);
         if (_ldbChatRatio < 0.99) {
             CGFloat chatW = contentW * _ldbChatRatio;
-            CGFloat splitX = mainClaudeBounds.origin.x + sidebarW + chatW;
+            CGFloat splitX = mainTargetBounds.origin.x + sidebarW + chatW;
             anchorRightX = splitX - 196.0;
             availableGap = MAX(44.0, chatW - 196.0 - 210.0);
         } else {
-            anchorRightX = mainClaudeBounds.origin.x + claudeW - 196.0;
+            anchorRightX = mainTargetBounds.origin.x + targetW - 196.0;
             availableGap = MAX(80.0, contentW - 196.0 - 240.0);
         }
     }
 
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     BOOL isMouseDragging = ([NSEvent pressedMouseButtons] != 0);
-    BOOL isMoving = (fabs(claudeW - _lastClaudeWidth) > 0.5) || (fabs(availableGap - _lastAvailableWidth) > 0.5);
+    BOOL isMoving = (fabs(targetW - _lastClaudeWidth) > 0.5) || (fabs(availableGap - _lastAvailableWidth) > 0.5);
     if (isMouseDragging || isMoving) {
         _activeResizeUntil = now + 0.8;
     }
@@ -922,7 +1330,7 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     for (NSScreen *scr in NSScreen.screens) {
         CGFloat topY = primaryScreenH - NSMaxY(scr.frame);
         CGRect qRect = CGRectMake(scr.frame.origin.x, topY, scr.frame.size.width, scr.frame.size.height);
-        if (CGRectContainsPoint(qRect, CGPointMake(CGRectGetMidX(mainClaudeBounds), CGRectGetMidY(mainClaudeBounds)))) {
+        if (CGRectContainsPoint(qRect, CGPointMake(CGRectGetMidX(mainTargetBounds), CGRectGetMidY(mainTargetBounds)))) {
             screenMinX = scr.frame.origin.x;
             break;
         }
@@ -931,7 +1339,7 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     CGFloat targetX = anchorRightX - _currentWidth + 4.0;
     CGFloat rightInset = 0.0;
     if (_isExpanded) {
-        CGFloat minAllowedX = MAX(screenMinX + 8.0, mainClaudeBounds.origin.x + 8.0);
+        CGFloat minAllowedX = MAX(screenMinX + 8.0, mainTargetBounds.origin.x + 8.0);
         if (targetX < minAllowedX) {
             rightInset = minAllowedX - targetX;
             targetX = minAllowedX;
@@ -939,18 +1347,18 @@ static NSString *extractLastJsonObjectForKey(NSData *haystack, const char *keyNe
     }
 
     if (fabs(availableGap - _lastAvailableWidth) > 1.0
-        || fabs(claudeW - _lastClaudeWidth) > 1.0
+        || fabs(targetW - _lastClaudeWidth) > 1.0
         || fabs(rightInset - _lastRightInset) > 1.0) {
         _lastAvailableWidth = availableGap;
-        _lastClaudeWidth = claudeW;
+        _lastClaudeWidth = targetW;
         _lastRightInset = rightInset;
-        NSString *layoutJs = [NSString stringWithFormat:@"window.__setClaudeLayout && window.__setClaudeLayout(%.0f, %.0f, %.0f);", availableGap, claudeW, rightInset];
+        NSString *layoutJs = [NSString stringWithFormat:@"window.__setClaudeLayout && window.__setClaudeLayout(%.0f, %.0f, %.0f);", availableGap, targetW, rightInset];
         [self.webView evaluateJavaScript:layoutJs completionHandler:nil];
     }
 
-    // 垂直对齐到 Claude 顶栏按钮中线（默认 22px）
+    // 垂直对齐到顶栏按钮中线（Claude 默认 22px，Antigravity 默认 20px）
     CGFloat topPadding = MAX(1.0, toolbarMidY - (_capsuleHeight / 2.0) - 3.0);
-    CGFloat targetY = primaryScreenH - (mainClaudeBounds.origin.y + topPadding + _currentHeight);
+    CGFloat targetY = primaryScreenH - (mainTargetBounds.origin.y + topPadding + _currentHeight);
 
     NSRect targetFrame = NSMakeRect(targetX, targetY, _currentWidth, _currentHeight);
     if (!NSEqualRects(targetFrame, _panel.frame)) {

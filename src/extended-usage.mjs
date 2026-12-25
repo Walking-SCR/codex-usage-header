@@ -24,6 +24,7 @@ import { basename, dirname, join, win32 } from 'node:path';
 export const crossBasename = (p) => win32.basename(String(p || ''));
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import * as zlib from 'node:zlib';
 import { exportQuotaSnapshot, readPoolStatus } from './dynamic-priority-adapter.mjs';
 import { getAccountHealth } from './account-health.mjs';
 import {
@@ -44,6 +45,55 @@ const dateKeyFormatters = new Map();
 export const DEFAULT_CLI_PROXY_URL = 'http://127.0.0.1:8317';
 export const GOOGLE_QUOTA_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
 export const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
+export const DEFAULT_ANTIGRAVITY_VERSION = '2.43.1';
+const ANTIGRAVITY_INFO_PLIST_PATH = '/Applications/Antigravity.app/Contents/Info.plist';
+
+let cachedAntigravityVersion = null;
+export function getAntigravityAppVersion(plistPath = ANTIGRAVITY_INFO_PLIST_PATH) {
+  if (plistPath === ANTIGRAVITY_INFO_PLIST_PATH && cachedAntigravityVersion) {
+    return cachedAntigravityVersion;
+  }
+  let version = DEFAULT_ANTIGRAVITY_VERSION;
+  try {
+    if (existsSync(plistPath)) {
+      const content = readFileSync(plistPath, 'utf8');
+      const match = content.match(/<key>\s*CFBundleShortVersionString\s*<\/key>\s*<string>\s*([^<\s]+)\s*<\/string>/);
+      if (match && match[1]) version = match[1].trim();
+    }
+  } catch { /* fallback to default version */ }
+  if (plistPath === ANTIGRAVITY_INFO_PLIST_PATH) cachedAntigravityVersion = version;
+  return version;
+}
+
+export function getAntigravityUserAgent(plistPath = ANTIGRAVITY_INFO_PLIST_PATH) {
+  const version = getAntigravityAppVersion(plistPath);
+  const platform = process.platform === 'darwin' ? 'darwin' : process.platform;
+  const arch = process.arch || 'arm64';
+  return `antigravity/hub/${version} ${platform}/${arch}`;
+}
+
+export function isZstdSupported() {
+  return typeof zlib.zstdDecompressSync === 'function';
+}
+
+export function statSqliteWithWal(dbPath) {
+  const dbStat = statSync(dbPath);
+  let walSize = 0;
+  let walMtime = 0;
+  try {
+    const walStat = statSync(`${dbPath}-wal`);
+    walSize = walStat.size || 0;
+    walMtime = walStat.mtimeMs || 0;
+  } catch { /* no active WAL file */ }
+  return {
+    inode: dbStat.ino || `${dbStat.birthtimeMs || dbStat.ctimeMs || 0}`,
+    size: dbStat.size || 0,
+    mtimeMs: dbStat.mtimeMs || 0,
+    walSize,
+    walMtime,
+    effectiveMtime: Math.max(dbStat.mtimeMs || 0, walMtime),
+  };
+}
 
 export function getAntigravityCredentials() {
   if (process.env.ANTIGRAVITY_CLIENT_ID && process.env.ANTIGRAVITY_CLIENT_SECRET) {
@@ -135,7 +185,7 @@ export function formatTokenCount(tokens, locale = 'en-US') {
 export function classifyModel(model) {
   const m = String(model || '').toLowerCase();
   if (/^(?:gpt-|codex-|o[134](?:-|$))/i.test(m)) return 'GPT';
-  if (/^gemini-/i.test(m)) return 'Gemini';
+  if (/^(?:gemini-|orchestrator(?:\b|[-_]))/i.test(m)) return 'Gemini';
   if (/^glm[-_]/i.test(m)) return 'GLM';
   if (/^deepseek[-_]/i.test(m)) return 'DeepSeek';
   if (/^claude[-_]/i.test(m)) return 'Claude';
@@ -161,6 +211,7 @@ function parseAntigravityGenEntry(buf, start, end) {
   let tokens = 0;
   let botId = '';
   let model = '';
+  let displayModel = '';
   while (pos < end) {
     const tagRes = readProtoVarint(buf, pos, end);
     if (!tagRes) break;
@@ -176,7 +227,7 @@ function parseAntigravityGenEntry(buf, start, end) {
       if (!lenRes || lenRes.val < 0 || lenRes.pos + lenRes.val > end) break;
       pos = lenRes.pos;
       const subEnd = pos + lenRes.val;
-      if (fieldNo === 4 && !botId) {
+      if (fieldNo === 4 && tokens === 0) {
         let sp = pos;
         let inTok = 0;
         let outTok = 0;
@@ -194,7 +245,7 @@ function parseAntigravityGenEntry(buf, start, end) {
             sp = sv.pos;
             if (sf === 2) inTok = sv.val;
             else if (sf === 3) outTok = sv.val;
-            else if (sf === 6) cacheTok = sv.val;
+            else if (sf === 5) cacheTok = sv.val;
           } else if (sw === 2) {
             const sl = readProtoVarint(buf, sp, subEnd);
             if (!sl || sl.pos + sl.val > subEnd) break;
@@ -204,19 +255,23 @@ function parseAntigravityGenEntry(buf, start, end) {
           else if (sw === 1) sp += 8;
           else break;
         }
-        if (bId.startsWith('bot-')) {
+        const total = inTok + outTok + cacheTok;
+        if (total > 0) {
           botId = bId;
-          tokens = inTok + outTok + cacheTok;
+          tokens = total;
         }
       } else if (fieldNo === 19) {
         model = buf.subarray(pos, subEnd).toString('utf8');
+      } else if (fieldNo === 21) {
+        displayModel = buf.subarray(pos, subEnd).toString('utf8');
       }
       pos = subEnd;
     } else if (wire === 5) pos += 4;
     else if (wire === 1) pos += 8;
     else break;
   }
-  return botId && tokens > 0 ? { botId, model: model || 'gemini', tokens } : null;
+  const resolvedModel = model || displayModel || 'gemini';
+  return tokens > 0 ? { botId, model: resolvedModel, tokens } : null;
 }
 
 export function parseAntigravityGenMetadataBlob(data) {
@@ -570,7 +625,7 @@ export class GeminiQuotaManager {
         headers: {
           'Authorization': `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
-          'User-Agent': 'antigravity/hub/2.29.0 darwin/arm64',
+          'User-Agent': getAntigravityUserAgent(),
         },
         timeout: 15000,
       }, (res) => {
@@ -598,7 +653,7 @@ export class GeminiQuotaManager {
 
   async fetchQuotaViaApiCall(accessToken) {
     const secretKey = this.readManagementKey();
-    return new Promise((resolve, reject) => {
+    const requestPath = (path) => new Promise((resolve, reject) => {
       const payload = JSON.stringify({
         url: this.quotaEndpoint,
         method: 'POST',
@@ -606,11 +661,11 @@ export class GeminiQuotaManager {
         header: {
           'Authorization': `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
-          'User-Agent': 'antigravity/hub/2.29.0 darwin/arm64',
+          'User-Agent': getAntigravityUserAgent(),
         },
       });
 
-      const req = httpRequest(`${this.cliProxyUrl}/v0/management/api-call`, {
+      const req = httpRequest(`${this.cliProxyUrl}${path}`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${secretKey}`,
@@ -635,7 +690,7 @@ export class GeminiQuotaManager {
               reject(err);
             }
           } else {
-            reject(new Error(`api-call HTTP status ${res.statusCode}`));
+            reject(Object.assign(new Error(`api-call HTTP status ${res.statusCode}`), { endpointStatus: res.statusCode }));
           }
         });
       });
@@ -644,6 +699,14 @@ export class GeminiQuotaManager {
       req.write(payload);
       req.end();
     });
+    try {
+      return await requestPath('/v8/management/requests/api-call');
+    } catch (err) {
+      // Only an absent endpoint indicates an older server. Never retry an
+      // authentication, upstream quota, or transport failure via another API.
+      if (err.endpointStatus !== 404 && err.endpointStatus !== 405) throw err;
+      return requestPath('/v0/management/api-call');
+    }
   }
 
   parseRawQuotaPayload(data) {
@@ -988,6 +1051,7 @@ export class TokenRollupEngine {
       days: {},
       coverageStartedAt: null,
       earliestRecordedDate: null,
+      zstTrackingStartedAt: null,
       historicalTotals: {},
       backfillComplete: false,
     };
@@ -1034,6 +1098,17 @@ export class TokenRollupEngine {
         }
         const needsMultiSourceBackfill = Boolean(this.claudeProjectsDir || this.antigravityDir)
           && raw.sourcesVersion !== SOURCES_VERSION;
+        const hasExistingTotals = Object.keys(raw.days || {}).length > 0
+          || Object.keys(raw.historicalTotals || {}).length > 0;
+        let zstTrackingStartedAt = typeof raw.zstTrackingStartedAt === 'string' && raw.zstTrackingStartedAt
+          ? raw.zstTrackingStartedAt
+          : null;
+        if (!zstTrackingStartedAt && hasExistingTotals) {
+          // Safe migration: prevent re-summing historical .jsonl.zst archives whose
+          // original .jsonl totals were already folded into days/historicalTotals.
+          zstTrackingStartedAt = new Date().toISOString();
+          this.dirty = true;
+        }
         this.data = {
           schemaVersion: SCHEMA_VERSION,
           sourcesVersion: SOURCES_VERSION,
@@ -1042,6 +1117,7 @@ export class TokenRollupEngine {
           days: raw.days || {},
           coverageStartedAt: raw.coverageStartedAt || null,
           earliestRecordedDate: raw.earliestRecordedDate || null,
+          zstTrackingStartedAt,
           historicalTotals: raw.historicalTotals || {},
           backfillComplete: needsMultiSourceBackfill
             ? false
@@ -1127,7 +1203,10 @@ export class TokenRollupEngine {
 
     if (this.data.files && typeof this.data.files === 'object') {
       for (const filePath of Object.keys(this.data.files)) {
-        if (!existsSync(filePath)) {
+        const stillExists = existsSync(filePath)
+          || (filePath.endsWith('.jsonl') && existsSync(`${filePath}.zst`))
+          || (filePath.endsWith('.jsonl.zst') && existsSync(filePath.slice(0, -4)));
+        if (!stillExists) {
           delete this.data.files[filePath];
           this.dirty = true;
           changed = true;
@@ -1140,7 +1219,60 @@ export class TokenRollupEngine {
     }
   }
 
-  processLine(line, fileRecord, dateFallback) {
+  rollbackTurApplied(fileRecord) {
+    const applied = fileRecord?.turApplied;
+    if (!applied || typeof applied !== 'object') return;
+    let reverted = false;
+    for (const [date, models] of Object.entries(applied)) {
+      if (!this.data.days[date] || !models || typeof models !== 'object') continue;
+      for (const [model, tokens] of Object.entries(models)) {
+        const amt = Number(tokens) || 0;
+        if (amt <= 0) continue;
+        const next = (this.data.days[date][model] || 0) - amt;
+        if (next <= 0) delete this.data.days[date][model];
+        else this.data.days[date][model] = next;
+        reverted = true;
+      }
+      if (Object.keys(this.data.days[date]).length === 0) delete this.data.days[date];
+    }
+    delete fileRecord.turApplied;
+    if (reverted) {
+      this.dirty = true;
+      this.snapshotRevision += 1;
+      this.snapshotCache = null;
+    }
+  }
+
+  commitTurFallback(fileRecord, turEntries) {
+    if (!turEntries || turEntries.length === 0 || fileRecord.hasTokenCount) return;
+    if (!fileRecord.turSeenIds || typeof fileRecord.turSeenIds !== 'object') {
+      fileRecord.turSeenIds = {};
+    }
+    if (!fileRecord.turApplied || typeof fileRecord.turApplied !== 'object') {
+      fileRecord.turApplied = {};
+    }
+    let changed = false;
+    for (const entry of turEntries) {
+      if (entry.responseId && fileRecord.turSeenIds[entry.responseId]) continue;
+      if (entry.responseId) {
+        fileRecord.turSeenIds[entry.responseId] = 1;
+        const keys = Object.keys(fileRecord.turSeenIds);
+        if (keys.length > 256) delete fileRecord.turSeenIds[keys[0]];
+      }
+      if (!this.data.days[entry.date]) this.data.days[entry.date] = {};
+      this.data.days[entry.date][entry.model] = (this.data.days[entry.date][entry.model] || 0) + entry.tokens;
+      if (!fileRecord.turApplied[entry.date]) fileRecord.turApplied[entry.date] = {};
+      fileRecord.turApplied[entry.date][entry.model] = (fileRecord.turApplied[entry.date][entry.model] || 0) + entry.tokens;
+      changed = true;
+    }
+    if (changed) {
+      this.dirty = true;
+      this.snapshotRevision += 1;
+      this.snapshotCache = null;
+    }
+  }
+
+  processLine(line, fileRecord, dateFallback, turCollector = null) {
     if (!line || !line.trim()) return;
     try {
       const event = JSON.parse(line);
@@ -1153,6 +1285,10 @@ export class TokenRollupEngine {
       } else if (event.type === 'event_msg' && event.payload?.type === 'token_count') {
         const total = Number(event.payload?.info?.total_token_usage?.total_tokens ?? event.payload?.total_token_usage?.total_tokens);
         if (Number.isFinite(total)) {
+          if (!fileRecord.hasTokenCount) {
+            this.rollbackTurApplied(fileRecord);
+            fileRecord.hasTokenCount = true;
+          }
           if (fileRecord.lastTotal === undefined || fileRecord.lastTotal === null) {
             fileRecord.lastTotal = total;
           } else {
@@ -1169,6 +1305,24 @@ export class TokenRollupEngine {
             } else if (delta < 0) {
               fileRecord.lastTotal = total;
             }
+          }
+        }
+      } else if (event.type === 'token_usage_record' && turCollector && !fileRecord.hasTokenCount) {
+        const usage = event.payload?.usage;
+        if (usage && typeof usage === 'object') {
+          const totalRaw = Number(usage.total_tokens);
+          const computed = (Number(usage.input_tokens) || 0)
+            + (Number(usage.cached_input_tokens) || 0)
+            + (Number(usage.cache_write_input_tokens) || 0)
+            + (Number(usage.output_tokens) || 0);
+          const tokens = Number.isFinite(totalRaw) && totalRaw > 0 ? totalRaw : computed;
+          if (Number.isFinite(tokens) && tokens > 0) {
+            const model = (typeof event.payload?.model === 'string' && event.payload.model.trim())
+              ? event.payload.model.trim()
+              : (fileRecord.currentModel || 'unknown');
+            const date = event.timestamp ? toDateKey(event.timestamp, this.timezone) : dateFallback;
+            const responseId = typeof event.payload?.response_id === 'string' ? event.payload.response_id : '';
+            turCollector.push({ date, model, tokens, responseId });
           }
         }
       } else if (event.message?.usage && typeof event.message.usage === 'object') {
@@ -1209,7 +1363,7 @@ export class TokenRollupEngine {
     if (!this.enabled) return;
     let stat;
     try {
-      stat = statSync(filePath);
+      stat = statSqliteWithWal(filePath);
     } catch (err) {
       if (err?.code === 'ENOENT' || !existsSync(filePath)) {
         if (this.data.files[filePath]) {
@@ -1220,7 +1374,7 @@ export class TokenRollupEngine {
       return;
     }
 
-    const fileId = stat.ino || `${stat.birthtimeMs || stat.ctimeMs || 0}`;
+    const fileId = stat.inode;
     let record = this.data.files[filePath];
     if (!record || record.inode !== fileId || typeof record.lastIdx !== 'number') {
       record = {
@@ -1228,24 +1382,30 @@ export class TokenRollupEngine {
         lastIdx: -1,
         mtime: 0,
         size: 0,
+        walSize: 0,
+        walMtime: 0,
       };
       this.data.files[filePath] = record;
       this.dirty = true;
     }
 
-    if (record.mtime === stat.mtimeMs && record.size === stat.size && record.lastIdx >= 0) {
+    if (record.mtime === stat.effectiveMtime
+      && record.size === stat.size
+      && (record.walSize || 0) === stat.walSize
+      && (record.walMtime || 0) === stat.walMtime
+      && record.lastIdx >= 0) {
       return;
     }
 
     const DatabaseSync = await getSqliteDatabaseSync();
     if (!DatabaseSync) return;
 
-    const dateFallback = toDateKey(stat.mtimeMs || Date.now(), this.timezone);
+    const dateFallback = toDateKey(stat.effectiveMtime || Date.now(), this.timezone);
     let db;
     try {
       db = new DatabaseSync(filePath, { open: true, readOnly: true });
       const stmt = db.prepare(
-        'SELECT g.idx AS idx, g.data AS data, s.metadata AS metadata FROM gen_metadata g LEFT JOIN steps s ON s.idx = g.idx WHERE g.idx > ? AND g.size > 20 ORDER BY g.idx ASC'
+        'SELECT g.idx AS idx, g.data AS data, s.metadata AS metadata FROM gen_metadata g LEFT JOIN steps s ON s.idx = g.idx WHERE g.idx > ? AND length(g.data) > 20 ORDER BY g.idx ASC'
       );
       const rows = typeof stmt.iterate === 'function' ? stmt.iterate(record.lastIdx) : stmt.all(record.lastIdx);
       let rowCounter = 0;
@@ -1270,8 +1430,10 @@ export class TokenRollupEngine {
           await new Promise(resolve => setImmediate(resolve));
         }
       }
-      record.mtime = stat.mtimeMs;
+      record.mtime = stat.effectiveMtime;
       record.size = stat.size;
+      record.walSize = stat.walSize;
+      record.walMtime = stat.walMtime;
       this.dirty = true;
     } catch {
       // 数据库正被写入或表结构为空时静默跳过，下轮继续。
@@ -1282,10 +1444,109 @@ export class TokenRollupEngine {
     }
   }
 
+  async scanZstdRolloutFile(filePath) {
+    if (!this.enabled || !isZstdSupported()) return;
+    let stat;
+    try {
+      stat = statSync(filePath);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || !existsSync(filePath)) {
+        if (this.data.files[filePath]) {
+          delete this.data.files[filePath];
+          this.dirty = true;
+        }
+      }
+      return;
+    }
+
+    const fileId = stat.ino || `${stat.birthtimeMs || stat.ctimeMs || 0}`;
+    const uncompressedPath = filePath.slice(0, -4);
+    let record = this.data.files[filePath];
+    if (!record && this.data.files[uncompressedPath]) {
+      // Session was already tracked as .jsonl before Codex compressed it to .jsonl.zst.
+      record = { ...this.data.files[uncompressedPath], inode: fileId, mtime: stat.mtimeMs, size: stat.size, zstDone: true };
+      this.data.files[filePath] = record;
+      delete this.data.files[uncompressedPath];
+      this.dirty = true;
+      return;
+    }
+
+    if (record && (record.zstDone || record.seededFromLegacyRollup)
+      && record.size === stat.size && record.mtime === stat.mtimeMs) {
+      return;
+    }
+
+    if (!record && this.data.zstTrackingStartedAt) {
+      const cutoffMs = Date.parse(this.data.zstTrackingStartedAt);
+      if (Number.isFinite(cutoffMs) && stat.mtimeMs <= cutoffMs) {
+        // Legacy compressed archive already folded into historicalTotals/days prior to .zst support.
+        this.data.files[filePath] = {
+          inode: fileId,
+          size: stat.size,
+          mtime: stat.mtimeMs,
+          seededFromLegacyRollup: true,
+          zstDone: true,
+        };
+        this.dirty = true;
+        return;
+      }
+    }
+
+    if (record && record.seededFromLegacyRollup) {
+      return;
+    }
+
+    const nextRecord = {
+      inode: fileId,
+      offset: 0,
+      lastTotal: undefined,
+      currentModel: 'unknown',
+      hasTokenCount: false,
+      mtime: stat.mtimeMs,
+      size: stat.size,
+      zstDone: false,
+    };
+    this.data.files[filePath] = nextRecord;
+    this.dirty = true;
+
+    const dateFallback = toDateKey(stat.mtimeMs || Date.now(), this.timezone);
+    const turCollector = [];
+    try {
+      const compressed = readFileSync(filePath);
+      const decompressed = zlib.zstdDecompressSync(compressed);
+      let lineStart = 0;
+      let lineCount = 0;
+      for (let i = 0; i < decompressed.length; i++) {
+        if (decompressed[i] !== 0x0a) continue;
+        this.processLine(decompressed.toString('utf8', lineStart, i), nextRecord, dateFallback, turCollector);
+        lineStart = i + 1;
+        if (++lineCount % 500 === 0) {
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+      if (lineStart < decompressed.length) {
+        this.processLine(decompressed.toString('utf8', lineStart), nextRecord, dateFallback, turCollector);
+      }
+      if (!nextRecord.hasTokenCount && turCollector.length > 0) {
+        this.commitTurFallback(nextRecord, turCollector);
+      }
+      nextRecord.zstDone = true;
+      nextRecord.offset = decompressed.length;
+      nextRecord.size = stat.size;
+      nextRecord.mtime = stat.mtimeMs;
+      this.dirty = true;
+    } catch {
+      // Corrupted or unsupported zstd frame; skip safely without failing the engine.
+    }
+  }
+
   async scanFileIncremental(filePath) {
     if (!this.enabled) return;
     if (filePath.endsWith('.db')) {
       return this.scanAntigravityDbIncremental(filePath);
+    }
+    if (filePath.endsWith('.jsonl.zst')) {
+      return this.scanZstdRolloutFile(filePath);
     }
     let stat;
     try {
@@ -1308,18 +1569,23 @@ export class TokenRollupEngine {
         offset: 0,
         lastTotal: undefined,
         currentModel: 'unknown',
+        hasTokenCount: false,
         mtime: stat.mtimeMs,
       };
       this.data.files[filePath] = record;
       this.dirty = true;
     } else {
       record.mtime = stat.mtimeMs;
+      if (record.hasTokenCount === undefined && record.lastTotal !== undefined && record.lastTotal !== null) {
+        record.hasTokenCount = true;
+      }
     }
 
     if (stat.size <= record.offset) return;
 
     const initialOffset = record.offset;
     const dateFallback = toDateKey(stat.mtimeMs || Date.now(), this.timezone);
+    const turCollector = [];
     let fd;
     try {
       fd = openSync(filePath, 'r');
@@ -1339,7 +1605,7 @@ export class TokenRollupEngine {
         let lineStart = 0;
         for (let i = 0; i < chunk.length; i++) {
           if (chunk[i] !== 0x0a) continue;
-          this.processLine(chunk.toString('utf8', lineStart, i), record, dateFallback);
+          this.processLine(chunk.toString('utf8', lineStart, i), record, dateFallback, turCollector);
           lineStart = i + 1;
         }
         pending = Buffer.from(chunk.subarray(lineStart));
@@ -1350,6 +1616,9 @@ export class TokenRollupEngine {
           pending = Buffer.alloc(0);
         }
         await new Promise(resolve => setImmediate(resolve));
+      }
+      if (!record.hasTokenCount && turCollector.length > 0) {
+        this.commitTurFallback(record, turCollector);
       }
     } catch {
       // 保留已提交到完整换行处的偏移，下轮重读未完成尾行。
@@ -1369,8 +1638,9 @@ export class TokenRollupEngine {
       this.dirScanCache.delete(dirPath);
       return { subdirs: [], files: [] };
     }
+    const maxCacheAgeMs = suffix === '.db' ? 30000 : 300000;
     const cached = this.dirScanCache.get(dirPath);
-    if (cached && cached.mtimeMs === dirStat.mtimeMs && (nowMs - cached.scannedAt) < 300000) {
+    if (cached && cached.mtimeMs === dirStat.mtimeMs && (nowMs - cached.scannedAt) < maxCacheAgeMs) {
       return cached;
     }
     const subdirs = [];
@@ -1383,8 +1653,10 @@ export class TokenRollupEngine {
           subdirs.push(full);
         } else if (entry.isFile() && entry.name.endsWith(suffix)) {
           try {
-            const st = statSync(full);
-            if (st.mtimeMs >= recentCutoffMs) files.push(full);
+            const effectiveMtime = suffix === '.db'
+              ? statSqliteWithWal(full).effectiveMtime
+              : statSync(full).mtimeMs;
+            if (effectiveMtime >= recentCutoffMs) files.push(full);
           } catch {}
         }
       }
@@ -1402,13 +1674,34 @@ export class TokenRollupEngine {
     const hotTrackedCutoffMs = nowMs - 48 * 3600000;
     if (recentOnly) this.incrementalSweepCounter += 1;
     const includeColdTracked = !recentOnly || (this.incrementalSweepCounter % 10 === 0);
+    const zstdOk = isZstdSupported();
+
+    const addRolloutFile = (fullPath) => {
+      if (fullPath.endsWith('.jsonl.zst')) {
+        if (!zstdOk) return;
+        const jsonlSibling = fullPath.slice(0, -4);
+        if (results.has(jsonlSibling) || existsSync(jsonlSibling)) return;
+        results.add(fullPath);
+        return;
+      }
+      results.add(fullPath);
+    };
 
     // 1. 已追踪活跃会话文件优先纳入检查（长会话跨天不断流）；
     // recentOnly 模式下仅每轮检查近 48h 活跃过或尚未记录 mtime 的热文件，每 10 轮做一次全量兜底巡检，
     // 消除数百个历史冷文件每 30 秒重复 statSync/existsSync 的系统调用风暴。
     if (this.data.files) {
       for (const [filePath, rec] of Object.entries(this.data.files)) {
-        const isHot = !rec || typeof rec.mtime !== 'number' || rec.mtime >= hotTrackedCutoffMs;
+        if (filePath.endsWith('.jsonl.zst') && !zstdOk) continue;
+        let isHot = !rec || typeof rec.mtime !== 'number' || rec.mtime >= hotTrackedCutoffMs;
+        if (!isHot && filePath.endsWith('.db') && !includeColdTracked) {
+          try {
+            const walStat = statSync(`${filePath}-wal`);
+            if (walStat.mtimeMs >= hotTrackedCutoffMs || walStat.size !== (rec.walSize || 0)) {
+              isHot = true;
+            }
+          } catch { /* no active wal */ }
+        }
         if (!isHot && !includeColdTracked) continue;
         if (existsSync(filePath)) {
           results.add(filePath);
@@ -1418,6 +1711,8 @@ export class TokenRollupEngine {
 
     // 2. Codex 会话文件 (~/.codex/sessions)
     if (this.sessionsDir && existsSync(this.sessionsDir)) {
+      const isRolloutName = (name) => name.startsWith('rollout-')
+        && (name.endsWith('.jsonl') || (zstdOk && name.endsWith('.jsonl.zst')));
       if (recentOnly) {
         const targetDays = new Set();
         for (let i = 0; i < 7; i++) {
@@ -1431,8 +1726,8 @@ export class TokenRollupEngine {
           try {
             const entries = readdirSync(dir, { withFileTypes: true });
             for (const entry of entries) {
-              if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) {
-                results.add(join(dir, entry.name));
+              if (entry.isFile() && isRolloutName(entry.name)) {
+                addRolloutFile(join(dir, entry.name));
               }
             }
           } catch {}
@@ -1441,8 +1736,8 @@ export class TokenRollupEngine {
         try {
           const rootEntries = readdirSync(this.sessionsDir, { withFileTypes: true });
           for (const entry of rootEntries) {
-            if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) {
-              results.add(join(this.sessionsDir, entry.name));
+            if (entry.isFile() && isRolloutName(entry.name)) {
+              addRolloutFile(join(this.sessionsDir, entry.name));
             }
           }
         } catch {}
@@ -1456,8 +1751,8 @@ export class TokenRollupEngine {
               const full = join(current, entry.name);
               if (entry.isDirectory()) {
                 queue.push(full);
-              } else if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) {
-                results.add(full);
+              } else if (entry.isFile() && isRolloutName(entry.name)) {
+                addRolloutFile(full);
               }
             }
           } catch { /* 忽略权限错误 */ }
@@ -1729,9 +2024,11 @@ export class ExtendedUsageCoordinator {
       this.tokenEngine.timezone = settings.timezone;
       this.tokenEngine.data = {
         schemaVersion: SCHEMA_VERSION,
+        sourcesVersion: SOURCES_VERSION,
         timezone: settings.timezone,
         files: {}, days: {}, coverageStartedAt: null,
-        earliestRecordedDate: null, historicalTotals: {}, backfillComplete: false,
+        earliestRecordedDate: null, zstTrackingStartedAt: null,
+        historicalTotals: {}, backfillComplete: false,
       };
       this.tokenEngine.snapshotRevision += 1;
       this.tokenEngine.snapshotCache = null;

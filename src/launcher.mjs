@@ -395,7 +395,9 @@ export function selectUsageTargets(targets) {
       if (target.type === 'page') {
         const pathname = url.pathname.toLowerCase();
         const combined = `${target.title || ''} ${target.url || ''}`.toLowerCase();
-        if (/splash|wizard|onboarding|devtools/i.test(combined)) return false;
+        if (url.protocol === 'agy-browser-stream:' || url.protocol === 'agy-mcp-app:') return false;
+        if (/splash|wizard|onboarding|devtools|permissionguide|permission-guide/i.test(combined)) return false;
+        if (/(?:^|[/?#_-])capture(?:$|[/?#_-])/i.test(pathname) || /^(?:capture)$/i.test((target.title || '').trim())) return false;
         if (url.protocol === 'vscode-file:' && pathname.includes('workbench.html')) {
           return true;
         }
