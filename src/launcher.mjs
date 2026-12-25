@@ -53,16 +53,6 @@ const CDP_EVALUATION_TIMEOUT_MS = 8000;
 const CDP_INJECTION_TIMEOUT_MS = 20000;
 const CDP_INJECTION_RETRY_DELAY_MS = 300;
 
-function readIconDataUrl(name) {
-  const data = readFileSync(join(ASSET_DIR, `${name}.svg`));
-  return `data:image/svg+xml;base64,${data.toString('base64')}`;
-}
-
-function readImageDataUrl(name, extension, mimeType) {
-  const data = readFileSync(join(ASSET_DIR, `${name}.${extension}`));
-  return `data:${mimeType};base64,${data.toString('base64')}`;
-}
-
 export function locateExecutable() {
   const candidates = desktopExecutableCandidates();
   return candidates.find(existsSync) ?? candidates[0];
@@ -872,7 +862,7 @@ function getBundleCacheSignature() {
 export function buildInjectableScript() {
   const sig = getBundleCacheSignature();
   if (sig && cachedInjectableBundle?.sig === sig) {
-    return { scriptCode: cachedInjectableBundle.scriptCode, contentHash: cachedInjectableBundle.contentHash };
+    return { ...cachedInjectableBundle.bundle };
   }
   const scriptSource = readFileSync(INJECTED_SCRIPT_PATH, 'utf8');
   const designCssBuffer = readFileSync(join(DESIGN_DIR, 'design.css'));
@@ -889,18 +879,12 @@ export function buildInjectableScript() {
   const scriptCode = scriptSource.includes('__INJECTED_CONTENT_HASH__')
     ? scriptSource.replace('__INJECTED_CONTENT_HASH__', contentHash)
     : scriptSource;
-  const icons = {
-    refresh: readIconDataUrl('refresh'),
-    database: readIconDataUrl('database'),
-    clock: readIconDataUrl('clock'),
-    resetCredit: readImageDataUrl('reset-credit', 'png', 'image/png'),
-  };
   const designCss = designCssBuffer.toString('utf8');
-  const staticBootstrap = `window.__codexUsageHeaderAccountHealth__ = ${getAccountHealth.toString()}; window.__codexUsageHeaderIcons__ = ${JSON.stringify(icons)}; window.__codexUsageHeaderDesignIcons__ = ${JSON.stringify(designIcons)}; window.__codexUsageHeaderDesignCSS__ = ${JSON.stringify(designCss)}; window.__codexUsageHeaderSource__ = ${JSON.stringify(join(__dirname, '..'))};`;
+  const staticBootstrap = `window.__codexUsageHeaderAccountHealth__ = ${getAccountHealth.toString()}; window.__codexUsageHeaderDesignIcons__ = ${JSON.stringify(designIcons)}; window.__codexUsageHeaderDesignCSS__ = ${JSON.stringify(designCss)}; window.__codexUsageHeaderSource__ = ${JSON.stringify(join(__dirname, '..'))};`;
   if (sig) {
-    cachedInjectableBundle = { sig, scriptCode, contentHash, staticBootstrap };
+    cachedInjectableBundle = { sig, bundle: { scriptCode, contentHash, staticBootstrap } };
   }
-  return { scriptCode, contentHash };
+  return { scriptCode, contentHash, staticBootstrap };
 }
 
 let cachedHelperPid = null;
@@ -944,7 +928,7 @@ function readCachedLiveSnapshot() {
 }
 
 export async function launchAndInject(port = DEFAULT_PORT, { launchIfNeeded = true, client = 'codex', fastFailOnRefused = false } = {}) {
-  const { scriptCode, contentHash } = buildInjectableScript();
+  const { scriptCode, contentHash, staticBootstrap } = buildInjectableScript();
   let targets;
 
   try {
@@ -988,20 +972,6 @@ export async function launchAndInject(port = DEFAULT_PORT, { launchIfNeeded = tr
   if (renderers.length === 0) throw new Error('no_renderer_targets');
 
   const initialSnapshot = readCachedLiveSnapshot();
-  const staticBootstrap = cachedInjectableBundle?.staticBootstrap ?? (() => {
-    const icons = {
-      refresh: readIconDataUrl('refresh'),
-      database: readIconDataUrl('database'),
-      clock: readIconDataUrl('clock'),
-      resetCredit: readImageDataUrl('reset-credit', 'png', 'image/png'),
-    };
-    const designIcons = Object.fromEntries(Object.entries(DESIGN_ICONS).map(([key, path]) => {
-      const data = readFileSync(join(DESIGN_DIR, path));
-      return [key, `data:image/svg+xml;base64,${data.toString('base64')}`];
-    }));
-    const designCss = readFileSync(join(DESIGN_DIR, 'design.css'), 'utf8');
-    return `window.__codexUsageHeaderAccountHealth__ = ${getAccountHealth.toString()}; window.__codexUsageHeaderIcons__ = ${JSON.stringify(icons)}; window.__codexUsageHeaderDesignIcons__ = ${JSON.stringify(designIcons)}; window.__codexUsageHeaderDesignCSS__ = ${JSON.stringify(designCss)}; window.__codexUsageHeaderSource__ = ${JSON.stringify(join(__dirname, '..'))};`;
-  })();
   const fullScript = `${staticBootstrap} window.__codexUsageHeaderInitialSnapshot__ = ${JSON.stringify(initialSnapshot)};\n${scriptCode}`;
 
   const results = await Promise.all(renderers.map(async target => {
@@ -1215,7 +1185,7 @@ async function main() {
       const exec = locateClientExecutable('claude');
       launchDesktopApp(exec, options.port);
     }
-    const monitor = await startUsageMonitor(DEFAULT_PORT);
+    await startUsageMonitor(DEFAULT_PORT);
     console.log(`[Codex Quota Header] Claude 顶栏悬浮胶囊已启动（智能吸附至窗口右上角，点击展开 590px 弹窗）。`);
     return;
   }

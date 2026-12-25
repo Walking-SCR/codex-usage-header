@@ -51,7 +51,7 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v clang >/dev/null 2>&1; then
   HELPER_BIN="$ROOT_DIR/bin/claude-overlay-helper"
   if [[ ! -x "$HELPER_BIN" || "$MAIN_M_HASH" != "$PREV_M_HASH" ]]; then
     rm -f "$HELPER_BIN.tmp"
-    clang -O2 -framework Cocoa -framework WebKit -framework ApplicationServices "$ROOT_DIR/src/claude-overlay/main.m" -o "$HELPER_BIN.tmp" 2>/dev/null || true
+    clang -O2 -framework Cocoa -framework WebKit -framework ApplicationServices -framework QuartzCore "$ROOT_DIR/src/claude-overlay/main.m" -o "$HELPER_BIN.tmp" 2>/dev/null || true
     if [[ -f "$HELPER_BIN.tmp" ]]; then
       chmod 0755 "$HELPER_BIN.tmp"
       /usr/bin/codesign --force --sign - --identifier "com.codex-usage-header.claude-overlay-helper" "$HELPER_BIN.tmp" >/dev/null 2>&1 || true

@@ -2,21 +2,24 @@
  * 单实例用量调度器。渲染器目标只提交命令，
  * 并通过本机 CDP Runtime.evaluate 接收脱敏快照。
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, statSync, watch } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppServerClient } from './account-client.mjs';
 import { ExtendedUsageCoordinator } from './extended-usage.mjs';
 import { triggerRebalance } from './dynamic-priority-adapter.mjs';
 import { readFailoverStatus, triggerToggleFailoverMode } from './failover-mode-adapter.mjs';
-import { evaluateInTarget, fetchCdpTargets, fetchAllCdpTargets, DEFAULT_CDP_PORTS, CLIENT_PORT_MAP, launchAndInject, selectUsageTargets, subscribeToCdpBinding, ensureClaudeOverlayHelper, findUninstrumentedCodexProcessesAsync, autoRelaunchCodexWithCdp } from './launcher.mjs';
+import { evaluateInTarget, fetchAllCdpTargets, DEFAULT_CDP_PORTS, CLIENT_PORT_MAP, launchAndInject, selectUsageTargets, subscribeToCdpBinding, ensureClaudeOverlayHelper, findUninstrumentedCodexProcessesAsync, autoRelaunchCodexWithCdp } from './launcher.mjs';
 import { acquireMonitorLock, releaseMonitorLock, monitorCodeHash, MONITOR_LOCK_PATH } from './monitor-lock.mjs';
-import { getDataDir, getSettingsPath, getSkillPath } from './platform-paths.mjs';
+import { getDataDir, getSettingsPath, getSkillPath, getAntigravityConversationsDir } from './platform-paths.mjs';
 
 const DEFAULT_CDP_PORT = 9229;
 const LIVE_STATUS_PATH = join(getDataDir(), 'live-status.json');
+const OVERLAY_ACTIVITY_PATH = join(getDataDir(), 'overlay-activity.json');
 const TARGET_DISCOVERY_RETRY_MS = 2000;
 const IDLE_REFRESH_MS = 180000;
+const ACTIVE_GEMINI_POLL_MS = 25000;
+const ANTIGRAVITY_ACTIVITY_COOLDOWN_MS = 8000;
 const ACTIVE_TARGET_POLL_MS = 5000;
 const IDLE_TARGET_POLL_MS = 15000;
 const COMMAND_BINDING_NAME = 'codexUsageHeaderCommandV1';
@@ -24,7 +27,6 @@ const MAX_NATIVE_COMMANDS = 256;
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SETTINGS_PATH = getSettingsPath();
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // 单实例锁：已有活锁时直接退出，绝不删除活进程持有的锁；
 // 过期锁（持有者已死）由 monitor-lock.mjs 安全替换。
@@ -232,6 +234,27 @@ export function detectActiveCdpClients(validItems = []) {
   return [...active].sort();
 }
 
+function createOverlayActivityReader() {
+  let lastMtimeMs = -1;
+  let lastSize = -1;
+  let cached = null;
+  return () => {
+    try {
+      const st = statSync(OVERLAY_ACTIVITY_PATH);
+      if (st.mtimeMs === lastMtimeMs && st.size === lastSize) return cached;
+      lastMtimeMs = st.mtimeMs;
+      lastSize = st.size;
+      const parsed = JSON.parse(readFileSync(OVERLAY_ACTIVITY_PATH, 'utf8'));
+      cached = parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      lastMtimeMs = -1;
+      lastSize = -1;
+      cached = null;
+    }
+    return cached;
+  };
+}
+
 function writeLiveStatusFile({ codex, extended, activeCdpClients }) {
   try {
     mkdirSync(dirname(LIVE_STATUS_PATH), { recursive: true });
@@ -321,6 +344,28 @@ async function run(cdpPort) {
     const expiredResetTracker = new ExpiredResetTracker();
     let nextTokensAt = 0;
     let nextGeminiAt = 0;
+    let nextActiveGeminiAt = 0;
+    let lastActiveGeminiAt = 0;
+    let antigravityActivityPending = false;
+    let antigravityWatchDebounce = null;
+    let antigravityWatcher = null;
+    let lastWrittenCodexRevision = -1;
+    const readOverlayActivity = createOverlayActivityReader();
+    try {
+      const agyConvDir = getAntigravityConversationsDir();
+      if (agyConvDir && existsSync(agyConvDir)) {
+        antigravityWatcher = watch(agyConvDir, { persistent: false }, () => {
+          if (antigravityWatchDebounce) return;
+          antigravityWatchDebounce = setTimeout(() => {
+            antigravityWatchDebounce = null;
+            antigravityActivityPending = true;
+            notifyMonitor();
+          }, 1200);
+          antigravityWatchDebounce?.unref?.();
+        });
+        antigravityWatcher.on?.('error', () => {});
+      }
+    } catch { /* ignore watcher setup error */ }
     let extendedRevision = 0;
     const deliveredExtendedRevision = new Map();
     const deliveredCodexRevision = new Map();
@@ -430,9 +475,10 @@ async function run(cdpPort) {
         }
       }
     };
-    const beginUsageRead = (manualRequests, refreshMs, shouldRefreshAgain) => {
+      const beginUsageRead = (manualRequests, refreshMs, shouldRefreshAgain) => {
       if (inFlight) {
         for (const command of manualRequests) {
+          if (!command.target) continue;
           inFlightContext?.manualIds.set(command.target.id || command.target.webSocketDebuggerUrl, command.id);
         }
         if (shouldRefreshAgain && inFlightContext) inFlightContext.refreshAgain = true;
@@ -440,6 +486,7 @@ async function run(cdpPort) {
       }
       const context = { manualIds: new Map(), refreshMs, refreshAgain: Boolean(shouldRefreshAgain) };
       for (const command of manualRequests) {
+        if (!command.target) continue;
         context.manualIds.set(command.target.id || command.target.webSocketDebuggerUrl, command.id);
       }
       inFlightContext = context;
@@ -475,7 +522,13 @@ async function run(cdpPort) {
       try { targets = selectUsageTargets(await fetchAllCdpTargets(watchedPorts)); } catch { targets = []; }
       codexCdpConnected = targets.some(target => target._cdpPort === cdpPort);
       if (!codexCdpConnected) checkCodexAutoAttach();
-      if (targets.length === 0) {
+      const overlayActivity = readOverlayActivity();
+      const overlayActive = Boolean(
+        overlayActivity
+        && Number.isFinite(overlayActivity.updatedAt)
+        && (Date.now() - overlayActivity.updatedAt) < 35000
+      );
+      if (targets.length === 0 && !overlayActive) {
         if (lastActiveCdpClientsKey !== '') {
           lastActiveCdpClientsKey = '';
           writeLiveStatusFile({ codex: latestCodexUsage, extended: cachedExtendedSnapshot, activeCdpClients: [] });
@@ -493,58 +546,66 @@ async function run(cdpPort) {
         deliveredExtendedRevision.delete(key);
         deliveredCodexRevision.delete(key);
       }
-      await Promise.all(targets.map(target => bindTarget(target).catch(() => {})));
-      const nativeCommands = pendingNativeCommands.splice(0);
+      let valid = [];
+      let nativeCommands = [];
+      if (targets.length > 0) {
+        await Promise.all(targets.map(target => bindTarget(target).catch(() => {})));
+        nativeCommands = pendingNativeCommands.splice(0);
+      } else {
+        pendingNativeCommands.length = 0;
+      }
       let lifecycleResync = false;
       for (const item of nativeCommands.filter(command => command.kind === 'lifecycle')) {
         const key = item.target.id || item.target.webSocketDebuggerUrl;
         visibleByTarget.set(key, item.visible);
         if (item.resync) lifecycleResync = true;
       }
-      const nowInspectMs = Date.now();
-      let inspections = await Promise.all(targets.map(async target => {
-        const key = target.id || target.webSocketDebuggerUrl;
-        const lastVerified = verifiedMountedAt.get(key) || 0;
-        if (bindingSubscriptions.has(key) && lastVerified > 0 && (nowInspectMs - lastVerified) < 20000 && !lifecycleResync) {
-          return {
-            target,
-            state: { mounted: true, hidden: visibleByTarget.get(key) === false, commands: [] },
-            fromCache: true,
-          };
-        }
-        try {
-          const state = await inspectTarget(target);
-          if (state?.mounted) verifiedMountedAt.set(key, nowInspectMs);
-          else verifiedMountedAt.delete(key);
-          return { target, state, fromCache: false };
-        } catch {
-          verifiedMountedAt.delete(key);
-          return null;
-        }
-      }));
-      let valid = inspections.filter(Boolean);
-      const unmountedPorts = [...new Set(
-        valid
-          .filter(item => !item.state.mounted)
-          .map(item => item.target._cdpPort || cdpPort)
-          .filter(port => !(autoRelaunchInFlight && port === cdpPort)),
-      )];
-      if (unmountedPorts.length > 0) {
-        try {
-          for (const cdpPort of unmountedPorts) {
-            await launchAndInject(cdpPort, { launchIfNeeded: false }).catch(() => {});
+      if (targets.length > 0) {
+        const nowInspectMs = Date.now();
+        let inspections = await Promise.all(targets.map(async target => {
+          const key = target.id || target.webSocketDebuggerUrl;
+          const lastVerified = verifiedMountedAt.get(key) || 0;
+          if (bindingSubscriptions.has(key) && lastVerified > 0 && (nowInspectMs - lastVerified) < 20000 && !lifecycleResync) {
+            return {
+              target,
+              state: { mounted: true, hidden: visibleByTarget.get(key) === false, commands: [] },
+              fromCache: true,
+            };
           }
-          targets = selectUsageTargets(await fetchAllCdpTargets(watchedPorts));
-          inspections = await Promise.all(targets.map(async target => {
-            const key = target.id || target.webSocketDebuggerUrl;
-            try {
-              const state = await inspectTarget(target);
-              if (state?.mounted) verifiedMountedAt.set(key, Date.now());
-              return { target, state, fromCache: false };
-            } catch { return null; }
-          }));
-          valid = inspections.filter(Boolean);
-        } catch { /* 目标可能正处于路由切换过程中 */ }
+          try {
+            const state = await inspectTarget(target);
+            if (state?.mounted) verifiedMountedAt.set(key, nowInspectMs);
+            else verifiedMountedAt.delete(key);
+            return { target, state, fromCache: false };
+          } catch {
+            verifiedMountedAt.delete(key);
+            return null;
+          }
+        }));
+        valid = inspections.filter(Boolean);
+        const unmountedPorts = [...new Set(
+          valid
+            .filter(item => !item.state.mounted)
+            .map(item => item.target._cdpPort || cdpPort)
+            .filter(port => !(autoRelaunchInFlight && port === cdpPort)),
+        )];
+        if (unmountedPorts.length > 0) {
+          try {
+            for (const cdpPort of unmountedPorts) {
+              await launchAndInject(cdpPort, { launchIfNeeded: false }).catch(() => {});
+            }
+            targets = selectUsageTargets(await fetchAllCdpTargets(watchedPorts));
+            inspections = await Promise.all(targets.map(async target => {
+              const key = target.id || target.webSocketDebuggerUrl;
+              try {
+                const state = await inspectTarget(target);
+                if (state?.mounted) verifiedMountedAt.set(key, Date.now());
+                return { target, state, fromCache: false };
+              } catch { return null; }
+            }));
+            valid = inspections.filter(Boolean);
+          } catch { /* 目标可能正处于路由切换过程中 */ }
+        }
       }
       const commands = valid.flatMap(item => (item.state.commands || (item.state.command ? [item.state.command] : [])).map(cmd => ({ ...cmd, target: item.target })));
       for (const item of valid) {
@@ -553,6 +614,9 @@ async function run(cdpPort) {
         visibleByTarget.set(key, !item.state.hidden);
       }
       commands.push(...nativeCommands.filter(command => command.kind !== 'lifecycle'));
+      if (overlayActivity?.command?.id && !seenCommands.has(overlayActivity.command.id)) {
+        commands.push({ ...overlayActivity.command, target: null });
+      }
       const uniqueCommands = new Map();
       for (const command of commands) {
         if (command?.id) uniqueCommands.set(command.id, command);
@@ -602,21 +666,25 @@ async function run(cdpPort) {
       for (const command of failoverCommands) {
         rememberCommand(command.id);
         triggerToggleFailoverMode().then(async result => {
-          await pushCommandAck(command.target, {
-            id: command.id,
-            kind: 'toggleFailoverMode',
-            success: Boolean(result?.ok ?? true),
-          }).catch(() => {});
+          if (command.target) {
+            await pushCommandAck(command.target, {
+              id: command.id,
+              kind: 'toggleFailoverMode',
+              success: Boolean(result?.ok ?? true),
+            }).catch(() => {});
+          }
           nextGeminiAt = 0;
           nextRefreshAt = 0;
           extendedRevision += 1;
           notifyMonitor();
         }).catch(async () => {
-          await pushCommandAck(command.target, {
-            id: command.id,
-            kind: 'toggleFailoverMode',
-            success: false,
-          }).catch(() => {});
+          if (command.target) {
+            await pushCommandAck(command.target, {
+              id: command.id,
+              kind: 'toggleFailoverMode',
+              success: false,
+            }).catch(() => {});
+          }
           extendedRevision += 1;
           notifyMonitor();
         });
@@ -635,15 +703,19 @@ async function run(cdpPort) {
                 notifyMonitor();
               });
           }
-          await pushCommandAck(command.target, {
-            id: command.id,
-            kind: 'rebalance',
-            success: Boolean(result?.ok),
-          }).catch(() => {});
+          if (command.target) {
+            await pushCommandAck(command.target, {
+              id: command.id,
+              kind: 'rebalance',
+              success: Boolean(result?.ok),
+            }).catch(() => {});
+          }
           extendedRevision += 1;
           notifyMonitor();
         }).catch(async () => {
-          await pushCommandAck(command.target, { id: command.id, kind: 'rebalance', success: false }).catch(() => {});
+          if (command.target) {
+            await pushCommandAck(command.target, { id: command.id, kind: 'rebalance', success: false }).catch(() => {});
+          }
           extendedRevision += 1;
           notifyMonitor();
         });
@@ -652,7 +724,7 @@ async function run(cdpPort) {
       const refreshCommands = commands.filter(command => command.kind === 'refresh' && command.id && !seenCommands.has(command.id));
       for (const command of refreshCommands) rememberCommand(command.id);
       const manualRequests = refreshCommands.filter(command => command.manual);
-      const anyVisible = valid.some(item => visibleByTarget.get(item.target.id || item.target.webSocketDebuggerUrl) !== false);
+      const anyVisible = overlayActive || valid.some(item => visibleByTarget.get(item.target.id || item.target.webSocketDebuggerUrl) !== false);
       const tokensIntervalMs = anyVisible ? 30000 : 180000;
       const geminiIntervalMs = anyVisible ? 180000 : 600000;
       const refreshMs = anyVisible ? settings.refreshIntervalSeconds * 1000 : IDLE_REFRESH_MS;
@@ -669,14 +741,43 @@ async function run(cdpPort) {
       }
 
       const geminiEnabled = Boolean(settings.enableGoogleAiPro || settings.enableDynamicPriority);
+      const currentAntiForActive = geminiEnabled ? extendedCoordinator.getSnapshot()?.antigravity : null;
+      const antiAccounts = currentAntiForActive?.accounts || [];
+      const activeGeminiAccount = antiAccounts.find(acc => acc.email === currentAntiForActive?.selectedAccount)
+        || antiAccounts.find(acc => acc.status === 'ready')
+        || antiAccounts[0]
+        || null;
+      const activeGeminiTarget = activeGeminiAccount?.email || null;
+
       if (geminiEnabled && Date.now() >= nextGeminiAt && !geminiRefreshInFlight) {
         nextGeminiAt = Date.now() + geminiIntervalMs;
+        lastActiveGeminiAt = Date.now();
+        nextActiveGeminiAt = lastActiveGeminiAt + ACTIVE_GEMINI_POLL_MS;
+        antigravityActivityPending = false;
         geminiRefreshInFlight = extendedCoordinator.refreshGemini().then(() => {
           extendedRevision += 1;
         }).catch(() => {}).finally(() => {
           geminiRefreshInFlight = null;
           notifyMonitor();
         });
+      }
+
+      if (geminiEnabled && anyVisible && activeGeminiTarget && antiAccounts.length > 0 && !geminiRefreshInFlight) {
+        const nowMs = Date.now();
+        const dueActivePoll = nowMs >= nextActiveGeminiAt;
+        const dueActivityPoll = antigravityActivityPending && (nowMs - lastActiveGeminiAt) >= ANTIGRAVITY_ACTIVITY_COOLDOWN_MS;
+        if (dueActivePoll || dueActivityPoll) {
+          antigravityActivityPending = false;
+          lastActiveGeminiAt = nowMs;
+          nextActiveGeminiAt = nowMs + ACTIVE_GEMINI_POLL_MS;
+          geminiRefreshInFlight = extendedCoordinator.refreshGemini(activeGeminiTarget)
+            .then(() => { extendedRevision += 1; })
+            .catch(() => {})
+            .finally(() => {
+              geminiRefreshInFlight = null;
+              notifyMonitor();
+            });
+        }
       }
 
       if (geminiEnabled && !geminiRefreshInFlight) {
@@ -713,7 +814,14 @@ async function run(cdpPort) {
             });
         }
         if (geminiEnabled && !geminiRefreshInFlight) {
-          geminiRefreshInFlight = extendedCoordinator.refreshGemini()
+          const hasManualRefresh = refreshCommands.some(cmd => cmd.manual);
+          const targeted = (!hasManualRefresh && overlayActive && activeGeminiTarget && antiAccounts.length > 0)
+            ? activeGeminiTarget
+            : undefined;
+          lastActiveGeminiAt = Date.now();
+          nextActiveGeminiAt = lastActiveGeminiAt + ACTIVE_GEMINI_POLL_MS;
+          antigravityActivityPending = false;
+          geminiRefreshInFlight = extendedCoordinator.refreshGemini(targeted)
             .then(() => { extendedRevision += 1; })
             .catch(() => {})
             .finally(() => {
@@ -779,6 +887,7 @@ async function run(cdpPort) {
         || snapshotBuiltForRevision !== extendedRevision
         || failoverChanged
         || cdpClientsChanged
+        || revision !== lastWrittenCodexRevision
         || Date.now() - lastExtendedSnapshotAt >= 15000) {
         const nextSnapshot = extendedCoordinator.getSnapshot();
         nextSnapshot.failover = currentFailover;
@@ -805,12 +914,13 @@ async function run(cdpPort) {
             return [range, value?.total, (value?.items || []).map(item => [item.key, item.tokens, (item.models || []).map(model => [model.id, model.tokens])])];
           })],
         });
-        if (extendedSignature !== lastExtendedSignature || cdpClientsChanged) {
+        if (extendedSignature !== lastExtendedSignature || cdpClientsChanged || revision !== lastWrittenCodexRevision) {
           if (extendedSignature !== lastExtendedSignature) {
             lastExtendedSignature = extendedSignature;
             extendedRevision += 1;
           }
           lastActiveCdpClientsKey = activeCdpClientsKey;
+          lastWrittenCodexRevision = revision;
           writeLiveStatusFile({
             codex: latestCodexUsage,
             extended: nextSnapshot,
@@ -834,6 +944,8 @@ async function run(cdpPort) {
   } finally {
     stoppingMonitor = true;
     if (codexWatchTimer) clearTimeout(codexWatchTimer);
+    if (antigravityWatchDebounce) clearTimeout(antigravityWatchDebounce);
+    try { antigravityWatcher?.close(); } catch { /* ignore */ }
     notifyMonitor();
     for (const unsubscribe of bindingSubscriptions.values()) unsubscribe();
     bindingSubscriptions.clear();

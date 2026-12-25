@@ -68,8 +68,9 @@ assert.match(injectedCode, /function buildSanitizedDiagnostics\(\)/, '必须具�
 assert.match(injectedCode, /classifyDiagnosticsError/, '必须提供固定错误分类');
 
 // 验证 buildSanitizedDiagnostics 模板中不含敏感字段捕获
-const diagTemplate = injectedCode.match(/function buildSanitizedDiagnostics\(\) \{([\s\S]*?)\n  (?:async )?function copySanitizedDiagnostics/);
+const diagTemplate = injectedCode.match(/function buildSanitizedDiagnostics\(\) \{([\s\S]*?)\n  function finishFailoverFeedback/);
 assert.ok(diagTemplate, 'buildSanitizedDiagnostics 实现必须存在');
+assert.doesNotMatch(diagTemplate[1], /__codexUsageHeaderSource__|binaryPath/);
 assert.doesNotMatch(diagTemplate[1], /email|access_token|refresh_token|auth_token|api_key|secret|password|bearer|cookie|credential|prompt|message|chat/i, '诊断摘要绝不能包含邮箱、Token密钥或对话正文');
 
 console.log('✓ All architectural refactor & optimization contracts passed!');

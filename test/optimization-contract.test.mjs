@@ -61,7 +61,27 @@ assert.match(overlayMain, /app_storage\.json/, 'Overlay helper must read Antigra
 assert.match(overlayMain, /st_mtimespec\.tv_nsec/, 'Overlay helper must cache theme file using nanosecond mtime');
 assert.match(overlayMain, /resolvedActiveTargetBundleId/, 'Overlay helper must resolve frontmost bundle on initial tick');
 assert.match(overlayMain, /0\.2126 \* r \+ 0\.7152 \* g \+ 0\.0722 \* b/, 'Overlay helper must compute relative luminance');
+assert.match(overlayMain, /pollAntigravityAppStorageLayout/, 'Overlay helper must read Antigravity layout from app_storage.json');
+assert.match(overlayMain, /auxPaneWidth/, 'Overlay helper must respect Antigravity auxPaneWidth when right side-pane is open');
+assert.match(overlayMain, /aux-pane-session/, 'Overlay helper must inspect Antigravity aux-pane-session state');
+assert.match(overlayMain, /AXSplitter/, 'Overlay helper must detect AXSplitter separating chat and right side-pane');
+assert.match(overlayMain, /打开 ide/, 'Overlay helper must anchor left of Antigravity chat header IDE button');
+assert.match(overlayMain, /computeAntigravityAvailableGap/, 'Overlay helper must compute title-aware Antigravity available gap');
+assert.match(overlayMain, /estimateHeaderTextWidth/, 'Overlay helper must clamp flex-1 header text width');
+assert.match(overlayMain, /AXStaticText/, 'Overlay helper must measure header title text nodes via AX');
+assert.match(renderer, /TIER_LADDER/, 'Renderer must define explicit responsive shrink tier ladder');
+assert.match(renderer, /tierMinWidthCache/, 'Renderer must cache measured capsule widths to prevent overflow');
+assert.match(overlayMain, /kOverlayCanvasWidth/, 'Overlay helper must use fixed-canvas WKWebView to eliminate leftward flash on expand');
+assert.match(overlayMain, /NSViewMinXMargin \| NSViewMinYMargin/, 'Overlay WKWebView must stay pinned top-right when NSPanel resizes');
+assert.match(overlayMain, /CATransaction/, 'Overlay panel/webView frame resize must be atomic without implicit animations');
+assert.match(overlayMain, /overlay-activity\.json/, 'Overlay helper must write overlay-activity.json for active polling & commands');
+assert.match(overlayMain, /lastStatusMtimeNsec/, 'Overlay helper must track nanosecond mtime on live-status.json');
 const overlayBuildSrc = readFileSync(join(root, 'src/claude-overlay/build-overlay.mjs'), 'utf8');
+assert.match(overlayBuildSrc, /codexUsageHeaderCommandV1/, 'Overlay build must expose native command bridge');
+const monitorSrc = readFileSync(join(root, 'src/monitor.mjs'), 'utf8');
+assert.match(monitorSrc, /overlay-activity\.json/, 'Monitor must watch overlay-activity.json for foreground overlay sessions');
+assert.match(monitorSrc, /ACTIVE_GEMINI_POLL_MS/, 'Monitor must run fast active-account Gemini polling');
+assert.match(monitorSrc, /lastWrittenCodexRevision/, 'Monitor must flush live-status.json on Codex-only revision updates');
 assert.match(overlayBuildSrc, /root\.dataset\.theme = 'dark'/, 'overlay __setTheme must set data-theme');
 assert.match(overlayBuildSrc, /window\.__codexUsageHeaderRelayout\?\.\(\)/, 'overlay __setTheme must trigger immediate relayout/rerender');
 assert.match(renderer, /data-agy-theme/, 'isDarkAppearance must check data-agy-theme');
@@ -140,7 +160,7 @@ const buildMeasureHelpers = new Function(
   'document',
   'getComputedStyle',
   'visibleRect',
-  `${renderer.slice(widthSliceStart, widthSliceEnd)}; return { measureAvailableWidth, computeFluidTrackWidth };`,
+  `${renderer.slice(widthSliceStart, widthSliceEnd)}; return { measureAvailableWidth };`,
 );
 const mockWindow = {
   get innerWidth() { return mockInnerWidth; },
@@ -152,7 +172,7 @@ const visibleRect = el => {
   const r = el?.getBoundingClientRect?.();
   return r && r.width > 0 && r.height > 0 ? r : null;
 };
-const { measureAvailableWidth, computeFluidTrackWidth } = buildMeasureHelpers(
+const { measureAvailableWidth } = buildMeasureHelpers(
   mockWindow,
   mockDocument,
   el => el?.style || {},
@@ -192,6 +212,7 @@ const newChatHeader = createMockEl({
 assert.ok(newChatHeader);
 const nestedMeasured = measureAvailableWidth(hostNested);
 assert.ok(nestedMeasured < 360 && nestedMeasured > 280, `nested new-chat-right at winW=680 must clamp to viewport and subtract leftNav+plusBtn, got ${nestedMeasured}`);
-assert.ok(computeFluidTrackWidth('compact', nestedMeasured, 'new-chat-right') < 50, 'fluid track width must narrow smoothly in compact mode');
+
+assert.doesNotMatch(renderer, /--quota-track-w|computeFluidTrackWidth|baseModeForWidth/);
 
 console.log('✓ Reduced redundant UI work and responsive compatibility contracts passed');

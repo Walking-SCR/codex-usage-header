@@ -17,7 +17,10 @@ const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const source = readFileSync(join(rootDir, 'src', 'injected.js'), 'utf8');
 
 // ---- 内容哈希：任何代码改动都改变哈希 ----
-const { scriptCode, contentHash } = buildInjectableScript();
+const { scriptCode, contentHash, staticBootstrap } = buildInjectableScript();
+assert.match(staticBootstrap, /__codexUsageHeaderDesignIcons__/);
+assert.doesNotMatch(staticBootstrap, /__codexUsageHeaderIcons__/);
+assert.equal(buildInjectableScript().staticBootstrap, staticBootstrap);
 assert.match(contentHash, /^[0-9a-f]{64}$/, 'contentHash 应为 sha256 hex');
 assert.ok(!scriptCode.includes('__INJECTED_CONTENT_HASH__'), '占位符必须被真实哈希替换');
 assert.ok(scriptCode.includes(`const CONTENT_HASH = '${contentHash}'`), '哈希必须注入到运行代码中');

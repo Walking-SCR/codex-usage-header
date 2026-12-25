@@ -10,7 +10,7 @@
  * 5. stderr 仅在后台保留有限尾部，不传入页面。
  */
 import { spawn, execFile } from 'node:child_process';
-import { locateCodexBinary, locateCodexBinaryAsync } from './desktop-runtime.mjs';
+import { locateCodexBinaryAsync } from './desktop-runtime.mjs';
 export { locateCodexBinary } from './desktop-runtime.mjs';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10000;

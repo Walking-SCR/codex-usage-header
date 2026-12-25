@@ -30,7 +30,7 @@ assert.match(renderer, /refreshTimeoutMs: 25000/);
 assert.doesNotMatch(renderer, /class="refresh-btn/);
 
 // 执行生产错误处理函数：首读失败结束加载，已有快照失败不清空数值。
-const errorHandler = renderer.match(/  function applyUsageError[\s\S]*?(?=  function saveInterval)/)?.[0];
+const errorHandler = renderer.match(/  function applyUsageError[\s\S]*?(?=  function toggleUsageModule)/)?.[0];
 assert.ok(errorHandler);
 const applyError = new Function('usageState', 'errorInfo', 'metadata', `
   let vouchersLoading = true, refreshState = 'loading', refreshRequestId = 'test-refresh';

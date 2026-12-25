@@ -9,9 +9,8 @@ const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 
 assert.match(source, /staleIndicatorText\(\)/);
 assert.match(source, /data-stale="true"/);
 assert.match(source, /connection-status/);
-assert.match(source, /function buildTokenSummary\(\)/);
-assert.match(source, /navigator\.clipboard\?\.writeText/);
-assert.match(source, /document\.execCommand\('copy'\)/);
+assert.doesNotMatch(source, /copyTextToClipboard|copyTokenSummary|copySanitizedDiagnostics/);
+assert.match(source, /getSanitizedDiagnostics: buildSanitizedDiagnostics/);
 assert.match(source, /coolingUntil/);
 assert.match(source, /health\.recoveryAt/);
 assert.match(source, /__codexUsageHeaderSetCommandAck__/);

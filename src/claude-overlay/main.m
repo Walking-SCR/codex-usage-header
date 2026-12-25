@@ -6,8 +6,12 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <QuartzCore/QuartzCore.h>
 #include <sys/stat.h>
 #include <dirent.h>
+
+static const CGFloat kOverlayCanvasWidth = 610.0;
+static const CGFloat kOverlayCanvasHeight = 684.0;
 
 typedef struct {
     CGRect rect;
@@ -44,7 +48,73 @@ static NSString *axCopyStringAttr(AXUIElementRef el, CFStringRef attr) {
         res = [(__bridge NSString *)ref copy];
     }
     CFRelease(ref);
-    return res;
+    return [res autorelease];
+}
+
+static BOOL textContainsWord(NSString *haystack, NSString *word) {
+    if (!haystack.length || !word.length) return NO;
+    NSRange search = NSMakeRange(0, haystack.length);
+    NSCharacterSet *alphaNum = [NSCharacterSet alphanumericCharacterSet];
+    while (search.location < haystack.length) {
+        NSRange r = [haystack rangeOfString:word options:NSCaseInsensitiveSearch range:search];
+        if (r.location == NSNotFound) return NO;
+        BOOL leftOk = (r.location == 0) || ![alphaNum characterIsMember:[haystack characterAtIndex:r.location - 1]];
+        NSUInteger end = r.location + r.length;
+        BOOL rightOk = (end >= haystack.length) || ![alphaNum characterIsMember:[haystack characterAtIndex:end]];
+        if (leftOk && rightOk) return YES;
+        search.location = r.location + 1;
+        search.length = haystack.length - search.location;
+    }
+    return NO;
+}
+
+static CGFloat estimateHeaderTextWidth(NSString *text) {
+    if (!text.length) return 0.0;
+    CGFloat w = 0.0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar ch = [text characterAtIndex:i];
+        w += (ch < 128) ? 7.6 : 13.5;
+    }
+    return w > 0.0 ? (w + 14.0) : 0.0;
+}
+
+static CGFloat computeAntigravityAvailableGap(CGFloat chatLeftEdge, CGFloat anchorX, NSArray<NSDictionary *> *titleItems, NSArray<NSDictionary *> *buttons) {
+    CGFloat headerSpan = MAX(48.0, anchorX - chatLeftEdge);
+    if (titleItems.count > 0) {
+        CGFloat measuredMaxRight = chatLeftEdge;
+        BOOL foundTitle = NO;
+        for (NSDictionary *item in titleItems) {
+            CGRect r = NSRectToCGRect([item[@"rect"] rectValue]);
+            if (r.origin.x < chatLeftEdge - 8.0 || r.origin.x >= anchorX - 16.0) continue;
+            BOOL overlapsAction = NO;
+            for (NSDictionary *btn in buttons) {
+                CGRect btnRect = NSRectToCGRect([btn[@"rect"] rectValue]);
+                if (btnRect.origin.x >= anchorX - 4.0 && CGRectIntersectsRect(CGRectInset(r, 1.0, 1.0), btnRect)) {
+                    overlapsAction = YES;
+                    break;
+                }
+            }
+            if (overlapsAction) continue;
+            NSString *txt = item[@"text"];
+            CGFloat rMaxX = CGRectGetMaxX(r);
+            if (txt.length > 0) {
+                CGFloat estW = estimateHeaderTextWidth(txt);
+                if (estW > 0.0) {
+                    rMaxX = MIN(rMaxX, r.origin.x + estW);
+                }
+            }
+            rMaxX = MIN(anchorX, rMaxX);
+            if (rMaxX > measuredMaxRight) {
+                measuredMaxRight = rMaxX;
+                foundTitle = YES;
+            }
+        }
+        if (foundTitle) {
+            return MAX(48.0, anchorX - measuredMaxRight - 14.0);
+        }
+    }
+    CGFloat titleReserve = MIN(400.0, headerSpan * 0.72);
+    return MAX(48.0, headerSpan - titleReserve - 16.0);
 }
 
 static NSData *snappyDecompressData(const uint8_t *src, size_t srcLen) {
@@ -231,6 +301,9 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
 @property (nonatomic, assign) NSInteger lastThemeDetected; // -1: uninit, 0: light, 1: dark
 @property (nonatomic, assign) NSInteger mouseOutsideTicks;
 @property (nonatomic, assign) time_t lastStatusMtime;
+@property (nonatomic, assign) long lastStatusMtimeNsec;
+@property (nonatomic, assign) off_t lastStatusSize;
+@property (nonatomic, assign) NSTimeInterval lastOverlayHeartbeatTime;
 @property (nonatomic, assign) time_t lastConfigMtime;
 @property (nonatomic, assign) time_t lastAgyConfigMtime;
 @property (nonatomic, assign) long lastAgyConfigNsec;
@@ -266,6 +339,17 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
 @property (nonatomic, assign) CGFloat ldbSidebarWidth;
 @property (nonatomic, assign) BOOL ldbSidebarCollapsed;
 @property (nonatomic, assign) CGFloat ldbChatRatio;
+
+// Antigravity app_storage.json layout cache (zero-permission & sidebar width)
+@property (nonatomic, assign) CGFloat agySidebarWidth;
+@property (nonatomic, assign) BOOL agySidebarCollapsed;
+@property (nonatomic, assign) CGFloat agyAuxPanePercent;
+@property (nonatomic, assign) BOOL agyAuxPaneOpen;
+@property (nonatomic, assign) NSTimeInterval lastAgyLayoutScanTime;
+@property (nonatomic, assign) time_t lastAgyLayoutMtime;
+@property (nonatomic, assign) long lastAgyLayoutNsec;
+@property (nonatomic, assign) off_t lastAgyLayoutSize;
+@property (nonatomic, assign) time_t lastAgyBrainMtime;
 @end
 
 @implementation OverlayController
@@ -295,6 +379,9 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
         _lastRightInset = -1.0;
         _lastThemeDetected = -1;
         _lastStatusMtime = 0;
+        _lastStatusMtimeNsec = 0;
+        _lastStatusSize = 0;
+        _lastOverlayHeartbeatTime = 0;
         _lastConfigMtime = 0;
         _lastAgyConfigMtime = 0;
         _lastAgyConfigNsec = 0;
@@ -324,6 +411,15 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
         _ldbSidebarWidth = 288.0;
         _ldbSidebarCollapsed = NO;
         _ldbChatRatio = 1.0;
+        _agySidebarWidth = 304.0;
+        _agySidebarCollapsed = NO;
+        _agyAuxPanePercent = 0.0;
+        _agyAuxPaneOpen = NO;
+        _lastAgyLayoutScanTime = 0;
+        _lastAgyLayoutMtime = 0;
+        _lastAgyLayoutNsec = 0;
+        _lastAgyLayoutSize = 0;
+        _lastAgyBrainMtime = 0;
         [self setupPanelAndWebView];
         [self setupWorkspaceObservers];
         if ([self isTargetOrSelfFrontmost]) {
@@ -499,8 +595,15 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
     [config.preferences setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
     [config setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
 
-    _webView = [[WKWebView alloc] initWithFrame:_panel.contentView.bounds configuration:config];
-    _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _panel.contentView.wantsLayer = YES;
+    _panel.contentView.layer.masksToBounds = YES;
+
+    NSRect webFrame = NSMakeRect(_currentWidth - kOverlayCanvasWidth,
+                                 _currentHeight - kOverlayCanvasHeight,
+                                 kOverlayCanvasWidth,
+                                 kOverlayCanvasHeight);
+    _webView = [[WKWebView alloc] initWithFrame:webFrame configuration:config];
+    _webView.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
     [_webView setValue:@NO forKey:@"drawsBackground"];
     _webView.navigationDelegate = self;
 
@@ -565,6 +668,7 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
     _lastClaudeWidth = 0.0;
     _lastRightInset = -1.0;
     _lastThemeDetected = -1;
+    _lastAgyLayoutScanTime = 0;
 }
 
 - (void)setupWorkspaceObservers {
@@ -601,6 +705,7 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
                 [self resetTargetTrackingCache];
             }
             self.activeTargetBundleId = app.bundleIdentifier;
+            [self writeOverlayActivityWithRawCommand:nil];
             [self resumeTimers];
             if (switchedBundle) {
                 [self pollStatusFile];
@@ -664,9 +769,54 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
     }
 }
 
+- (void)writeOverlayActivityWithRawCommand:(NSString *)rawCommand {
+    @autoreleasepool {
+        NSString *dirPath = [@"~/Library/Application Support/Codex Quota Header" stringByExpandingTildeInPath];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dirPath withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *destPath = [dirPath stringByAppendingPathComponent:@"overlay-activity.json"];
+        NSString *tmpPath = [destPath stringByAppendingFormat:@".tmp.%d", getpid()];
+        long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+        NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                        ([self resolvedActiveTargetBundleId] ?: @""), @"activeApp",
+                                        @(nowMs), @"updatedAt",
+                                        nil];
+        if ([rawCommand isKindOfClass:[NSString class]] && rawCommand.length > 0) {
+            NSData *cmdData = [rawCommand dataUsingEncoding:NSUTF8StringEncoding];
+            if (cmdData) {
+                NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:cmdData options:0 error:nil];
+                NSDictionary *cmdDict = ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"command"] isKindOfClass:[NSDictionary class]])
+                    ? parsed[@"command"]
+                    : nil;
+                if (cmdDict && cmdDict[@"id"] && cmdDict[@"kind"]) {
+                    payload[@"command"] = cmdDict;
+                    payload[@"refreshRequestedAt"] = @(nowMs);
+                }
+            }
+        }
+        NSData *outData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (outData && [outData writeToFile:tmpPath options:0 error:nil]) {
+            chmod(tmpPath.fileSystemRepresentation, 0600);
+            rename(tmpPath.fileSystemRepresentation, destPath.fileSystemRepresentation);
+            _lastOverlayHeartbeatTime = [NSDate timeIntervalSinceReferenceDate];
+        }
+    }
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)message.body;
+    if ([dict[@"type"] isEqualToString:@"command"]) {
+        NSString *raw = [dict[@"raw"] isKindOfClass:[NSString class]] ? dict[@"raw"] : nil;
+        if ([NSThread isMainThread]) {
+            [self writeOverlayActivityWithRawCommand:raw];
+        } else {
+            NSString *rawCopy = [[raw copy] autorelease];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self writeOverlayActivityWithRawCommand:rawCopy];
+            });
+        }
+        return;
+    }
     BOOL expanded = [dict[@"expanded"] boolValue];
     CGFloat w = [dict[@"width"] doubleValue] ?: _currentWidth;
     CGFloat h = [dict[@"height"] doubleValue] ?: _currentHeight;
@@ -724,7 +874,7 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
         [[NSRunLoop mainRunLoop] addTimer:_trackingTimer forMode:NSRunLoopCommonModes];
     }
     if (!_statusTimer || !_statusTimer.isValid) {
-        _statusTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+        _statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                         target:self
                                                       selector:@selector(pollStatusFile)
                                                       userInfo:nil
@@ -751,17 +901,27 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
         [self.webView evaluateJavaScript:themeJs completionHandler:nil];
     }
 
+    if ([self isTargetOrSelfFrontmost]
+        && ([NSDate timeIntervalSinceReferenceDate] - _lastOverlayHeartbeatTime) >= 12.0) {
+        [self writeOverlayActivityWithRawCommand:nil];
+    }
+
     NSString *statusPath = [@"~/Library/Application Support/Codex Quota Header/live-status.json" stringByExpandingTildeInPath];
     struct stat st;
     if (stat(statusPath.fileSystemRepresentation, &st) != 0) {
         _antigravityCdpActive = NO;
         return;
     }
-    if (st.st_mtime == _lastStatusMtime && _lastStatusMtime > 0) return;
+    if (st.st_mtimespec.tv_sec == _lastStatusMtime
+        && st.st_mtimespec.tv_nsec == _lastStatusMtimeNsec
+        && st.st_size == _lastStatusSize
+        && _lastStatusMtime > 0) return;
 
     NSData *data = [NSData dataWithContentsOfFile:statusPath];
     if (!data) return;
-    _lastStatusMtime = st.st_mtime;
+    _lastStatusMtime = st.st_mtimespec.tv_sec;
+    _lastStatusMtimeNsec = st.st_mtimespec.tv_nsec;
+    _lastStatusSize = st.st_size;
 
     BOOL nextAgyCdpActive = NO;
     NSDictionary *parsedObj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -1121,7 +1281,133 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
     return NO;
 }
 
+- (void)pollAntigravityAppStorageLayout {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval minInterval = (now < _activeResizeUntil) ? 0.35 : 1.2;
+    if (now - _lastAgyLayoutScanTime < minInterval) return;
+    _lastAgyLayoutScanTime = now;
+
+    NSString *appStoragePath = [@"~/Library/Application Support/Antigravity/app_storage.json" stringByExpandingTildeInPath];
+    struct stat ast;
+    if (stat(appStoragePath.fileSystemRepresentation, &ast) != 0) return;
+
+    NSString *brainDir = [@"~/.gemini/antigravity/brain" stringByExpandingTildeInPath];
+    struct stat bst;
+    time_t curBrainMtime = 0;
+    if (stat(brainDir.fileSystemRepresentation, &bst) == 0) {
+        curBrainMtime = bst.st_mtime;
+    }
+
+    if (_lastAgyLayoutMtime == ast.st_mtimespec.tv_sec
+        && _lastAgyLayoutNsec == ast.st_mtimespec.tv_nsec
+        && _lastAgyLayoutSize == ast.st_size
+        && _lastAgyBrainMtime == curBrainMtime
+        && _lastAgyLayoutMtime > 0) {
+        return;
+    }
+
+    _lastAgyLayoutMtime = ast.st_mtimespec.tv_sec;
+    _lastAgyLayoutNsec = ast.st_mtimespec.tv_nsec;
+    _lastAgyLayoutSize = ast.st_size;
+    _lastAgyBrainMtime = curBrainMtime;
+
+    @autoreleasepool {
+        NSData *data = [NSData dataWithContentsOfFile:appStoragePath];
+        if (!data) return;
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]]) return;
+
+        // 1. Left sidebar width
+        double sbw = [json[@"sidebarWidth"] doubleValue];
+        if (sbw >= 180.0 && sbw <= 480.0) {
+            _agySidebarWidth = (CGFloat)sbw;
+        }
+
+        // 2. Sidebar collapsed flags (collapsed only when all present flags are YES)
+        BOOL hasCollapsedFlag = NO;
+        BOOL allCollapsed = YES;
+        for (NSString *key in json) {
+            if ([key hasPrefix:@"sidebarCollapsed-"]) {
+                id val = json[key];
+                if ([val respondsToSelector:@selector(boolValue)]) {
+                    hasCollapsedFlag = YES;
+                    if (![val boolValue]) {
+                        allCollapsed = NO;
+                        break;
+                    }
+                }
+            }
+        }
+        _agySidebarCollapsed = hasCollapsedFlag ? allCollapsed : NO;
+
+        // 3. Right aux pane width percentage
+        double apw = [json[@"auxPaneWidth"] doubleValue];
+        if (apw > 10.0 && apw < 85.0) {
+            _agyAuxPanePercent = (CGFloat)apw;
+        }
+
+        // 4. Active conversation UUID: most recently modified 36-char directory under ~/.gemini/antigravity/brain
+        NSString *activeUuid = nil;
+        time_t newestUuidTime = 0;
+        DIR *dp = opendir(brainDir.fileSystemRepresentation);
+        if (dp) {
+            struct dirent *entry;
+            while ((entry = readdir(dp)) != NULL) {
+                const char *name = entry->d_name;
+                if (name[0] == '.' || strlen(name) != 36) continue;
+                NSString *full = [brainDir stringByAppendingPathComponent:[NSString stringWithUTF8String:name]];
+                struct stat est;
+                if (stat(full.fileSystemRepresentation, &est) == 0 && S_ISDIR(est.st_mode)) {
+                    if (est.st_mtime >= newestUuidTime) {
+                        newestUuidTime = est.st_mtime;
+                        activeUuid = [NSString stringWithUTF8String:name];
+                    }
+                }
+            }
+            closedir(dp);
+        }
+
+        BOOL paneOpen = NO;
+        if (activeUuid.length == 36) {
+            // Check aux-pane-session (JSON string or dict)
+            id v1Raw = json[@"aux-pane-session"];
+            NSDictionary *v1 = nil;
+            if ([v1Raw isKindOfClass:[NSString class]]) {
+                NSData *v1Data = [(NSString *)v1Raw dataUsingEncoding:NSUTF8StringEncoding];
+                if (v1Data) v1 = [NSJSONSerialization JSONObjectWithData:v1Data options:0 error:nil];
+            } else if ([v1Raw isKindOfClass:[NSDictionary class]]) {
+                v1 = (NSDictionary *)v1Raw;
+            }
+            NSDictionary *v1Pane = [v1 isKindOfClass:[NSDictionary class]] ? v1[@"conversationPanes"][activeUuid] : nil;
+            if ([v1Pane isKindOfClass:[NSDictionary class]] && v1Pane[@"isPaneOpen"] != nil) {
+                paneOpen = [v1Pane[@"isPaneOpen"] boolValue];
+            } else {
+                // Fallback: aux-pane-v2-session
+                id v2Raw = json[@"aux-pane-v2-session"];
+                NSDictionary *v2 = nil;
+                if ([v2Raw isKindOfClass:[NSString class]]) {
+                    NSData *v2Data = [(NSString *)v2Raw dataUsingEncoding:NSUTF8StringEncoding];
+                    if (v2Data) v2 = [NSJSONSerialization JSONObjectWithData:v2Data options:0 error:nil];
+                } else if ([v2Raw isKindOfClass:[NSDictionary class]]) {
+                    v2 = (NSDictionary *)v2Raw;
+                }
+                NSDictionary *v2Pane = [v2 isKindOfClass:[NSDictionary class]] ? v2[@"conversationPanes"][activeUuid] : nil;
+                if ([v2Pane isKindOfClass:[NSDictionary class]]) {
+                    NSString *activeTab = [v2Pane[@"activeTabId"] isKindOfClass:[NSString class]] ? v2Pane[@"activeTabId"] : nil;
+                    NSArray *tabs = [v2Pane[@"tabs"] isKindOfClass:[NSArray class]] ? v2Pane[@"tabs"] : nil;
+                    if (activeTab.length > 0 && tabs.count > 0) {
+                        paneOpen = YES;
+                    }
+                }
+            }
+        }
+        _agyAuxPaneOpen = paneOpen;
+    }
+}
+
 - (BOOL)scanAntigravityHeaderViaAX:(pid_t)agyPid winBounds:(CGRect)winBounds {
+    [self pollAntigravityAppStorageLayout];
+
     if (!AXIsProcessTrusted()) {
         _cachedAxValid = NO;
         return NO;
@@ -1135,88 +1421,277 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
     _lastAxScanTime = now;
     _lastScannedWinBounds = winBounds;
 
-    AXUIElementRef axApp = AXUIElementCreateApplication(agyPid);
-    if (!axApp) return NO;
-    if (_axEnabledPid != agyPid) {
-        AXUIElementSetAttributeValue(axApp, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-        _axEnabledPid = agyPid;
-    }
-
-    CFTypeRef winRef = NULL;
-    if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &winRef) != kAXErrorSuccess || !winRef) {
-        AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winRef);
-    }
-    if (!winRef) {
-        CFTypeRef winsRef = NULL;
-        if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
-            NSArray *wins = (__bridge NSArray *)winsRef;
-            if (wins.count > 0) winRef = CFRetain((__bridge CFTypeRef)wins[0]);
-            CFRelease(winsRef);
-        }
-    }
-    CFRelease(axApp);
-    if (!winRef) {
-        _cachedAxValid = NO;
-        return NO;
-    }
-
-    CGFloat headerTop = winBounds.origin.y - 4.0;
-    CGFloat headerBottom = winBounds.origin.y + 48.0;
-    CGFloat rightEdge = CGRectGetMaxX(winBounds);
-    CGFloat minBtnX = rightEdge - 320.0;
-    CGFloat bestLeftX = rightEdge;
-    CGFloat centerSum = 0.0;
-    NSInteger count = 0;
-
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:@{@"el": (__bridge id)winRef, @"depth": @0}];
-    CFRelease(winRef);
-
-    NSInteger visited = 0;
-    while (stack.count > 0 && visited < 380) {
-        NSDictionary *node = stack.lastObject;
-        [stack removeLastObject];
-        AXUIElementRef el = (__bridge AXUIElementRef)node[@"el"];
-        NSInteger depth = [node[@"depth"] integerValue];
-        visited++;
-
-        CGRect rect = CGRectZero;
-        BOOL hasRect = axGetRect(el, &rect);
-        if (hasRect && rect.size.width > 0 && rect.size.height > 0) {
-            if (rect.origin.y > headerBottom || CGRectGetMaxY(rect) < headerTop) continue;
+    BOOL resolved = NO;
+    @autoreleasepool {
+        AXUIElementRef axApp = AXUIElementCreateApplication(agyPid);
+        if (!axApp) return NO;
+        if (_axEnabledPid != agyPid) {
+            AXUIElementSetAttributeValue(axApp, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+            _axEnabledPid = agyPid;
         }
 
-        NSString *role = axCopyStringAttr(el, kAXRoleAttribute);
-        if (([role isEqualToString:@"AXButton"] || [role isEqualToString:@"AXCheckBox"] || [role isEqualToString:@"AXMenuButton"])
-            && hasRect && rect.size.width >= 14.0 && rect.size.width <= 120.0 && rect.size.height >= 14.0 && rect.size.height <= 42.0
-            && rect.origin.x >= minBtnX && rect.origin.x < rightEdge - 2.0
-            && rect.origin.y >= headerTop && CGRectGetMaxY(rect) <= headerBottom) {
-            if (rect.origin.x < bestLeftX) bestLeftX = rect.origin.x;
-            centerSum += CGRectGetMidY(rect) - winBounds.origin.y;
-            count++;
+        CFTypeRef winRef = NULL;
+        if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &winRef) != kAXErrorSuccess || !winRef) {
+            AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winRef);
+        }
+        if (!winRef) {
+            CFTypeRef winsRef = NULL;
+            if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+                NSArray *wins = (__bridge NSArray *)winsRef;
+                if (wins.count > 0) winRef = CFRetain((__bridge CFTypeRef)wins[0]);
+                CFRelease(winsRef);
+            }
+        }
+        CFRelease(axApp);
+        if (!winRef) {
+            _cachedAxValid = NO;
+            return NO;
         }
 
-        if (depth < 32) {
-            CFTypeRef childrenRef = NULL;
-            if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess && childrenRef) {
-                NSArray *children = (__bridge NSArray *)childrenRef;
-                for (NSInteger idx = (NSInteger)children.count - 1; idx >= 0; idx--) {
-                    [stack addObject:@{@"el": children[idx], @"depth": @(depth + 1)}];
+        CGFloat winX = winBounds.origin.x;
+        CGFloat headerTop = winBounds.origin.y - 4.0;
+        CGFloat headerBottom = winBounds.origin.y + 52.0;
+        CGFloat rightEdge = CGRectGetMaxX(winBounds);
+        CGFloat leftSidebarEdge = winX + (_agySidebarCollapsed ? 0.0 : _agySidebarWidth);
+
+        NSMutableArray<NSDictionary *> *buttons = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *titleItems = [NSMutableArray array];
+        CGFloat auxSplitX = 0.0;
+        BOOL foundAuxSplit = NO;
+
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:@{@"el": (__bridge id)winRef, @"depth": @0}];
+        CFRelease(winRef);
+
+        NSInteger visited = 0;
+        while (stack.count > 0 && visited < 700) {
+            NSDictionary *node = stack.lastObject;
+            [stack removeLastObject];
+            AXUIElementRef el = (__bridge AXUIElementRef)node[@"el"];
+            NSInteger depth = [node[@"depth"] integerValue];
+            visited++;
+
+            CGRect rect = CGRectZero;
+            BOOL hasRect = axGetRect(el, &rect);
+            NSString *role = axCopyStringAttr(el, kAXRoleAttribute);
+
+            // Capture vertical AXSplitter separating chat pane from right aux pane
+            if ([role isEqualToString:@"AXSplitter"] && hasRect) {
+                if (rect.size.height >= 200.0 && rect.size.width <= 16.0
+                    && rect.origin.x > winX + 260.0 && rect.origin.x < rightEdge - 160.0) {
+                    BOOL nearLeftSidebar = (!_agySidebarCollapsed && fabs(rect.origin.x - leftSidebarEdge) <= 24.0);
+                    if (!nearLeftSidebar) {
+                        if (!foundAuxSplit || rect.origin.x < auxSplitX) {
+                            auxSplitX = rect.origin.x;
+                            foundAuxSplit = YES;
+                        }
+                    }
                 }
-                CFRelease(childrenRef);
+            }
+
+            if (hasRect && rect.size.width > 0 && rect.size.height > 0) {
+                BOOL isTall = (rect.size.height >= 120.0);
+                if (!isTall && (rect.origin.y > headerBottom || CGRectGetMaxY(rect) < headerTop)) {
+                    continue;
+                }
+            }
+
+            if (([role isEqualToString:@"AXButton"]
+                 || [role isEqualToString:@"AXCheckBox"]
+                 || [role isEqualToString:@"AXMenuButton"]
+                 || [role isEqualToString:@"AXPopUpButton"])
+                && hasRect
+                && rect.size.width >= 14.0 && rect.size.width <= 150.0
+                && rect.size.height >= 14.0 && rect.size.height <= 44.0
+                && rect.origin.x >= winX + 90.0 && rect.origin.x < rightEdge - 2.0
+                && rect.origin.y >= headerTop && CGRectGetMaxY(rect) <= headerBottom) {
+                NSString *t = axCopyStringAttr(el, kAXTitleAttribute) ?: @"";
+                NSString *d = axCopyStringAttr(el, kAXDescriptionAttribute) ?: @"";
+                NSString *h = axCopyStringAttr(el, kAXHelpAttribute) ?: @"";
+                NSString *ident = axCopyStringAttr(el, kAXIdentifierAttribute) ?: @"";
+                NSString *combined = [[NSString stringWithFormat:@"%@ %@ %@ %@", t, d, h, ident] lowercaseString];
+                [buttons addObject:@{
+                    @"rect": [NSValue valueWithRect:NSRectFromCGRect(rect)],
+                    @"label": combined,
+                }];
+            } else if (([role isEqualToString:@"AXStaticText"]
+                        || [role isEqualToString:@"AXHeading"]
+                        || [role isEqualToString:@"AXLink"])
+                       && hasRect
+                       && rect.size.width >= 6.0 && rect.size.height >= 10.0 && rect.size.height <= 42.0
+                       && rect.origin.x >= winX + 40.0 && rect.origin.x < rightEdge - 2.0
+                       && rect.origin.y >= headerTop && CGRectGetMaxY(rect) <= headerBottom) {
+                NSString *txt = axCopyStringAttr(el, kAXValueAttribute) ?: axCopyStringAttr(el, kAXTitleAttribute) ?: @"";
+                [titleItems addObject:@{
+                    @"rect": [NSValue valueWithRect:NSRectFromCGRect(rect)],
+                    @"text": txt,
+                }];
+            }
+
+            if (depth < 36) {
+                CFTypeRef childrenRef = NULL;
+                if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess && childrenRef) {
+                    NSArray *children = (__bridge NSArray *)childrenRef;
+                    for (NSInteger idx = (NSInteger)children.count - 1; idx >= 0; idx--) {
+                        [stack addObject:@{@"el": children[idx], @"depth": @(depth + 1)}];
+                    }
+                    CFRelease(childrenRef);
+                }
+            }
+        }
+
+        // Priority 1: Explicit Chat Header IDE Button ("打开 IDE" / "Open IDE" / word "ide" / "open in")
+        CGRect ideRect = CGRectZero;
+        BOOL foundIde = NO;
+        for (NSDictionary *btn in buttons) {
+            NSString *lbl = btn[@"label"];
+            if ([lbl containsString:@"打开 ide"]
+                || [lbl containsString:@"open ide"]
+                || [lbl containsString:@"open in"]
+                || textContainsWord(lbl, @"ide")) {
+                CGRect r = NSRectToCGRect([btn[@"rect"] rectValue]);
+                if (!foundIde || r.origin.x < ideRect.origin.x) {
+                    ideRect = r;
+                    foundIde = YES;
+                }
+            }
+        }
+
+        if (foundIde) {
+            CGFloat clusterLeftX = ideRect.origin.x;
+            CGFloat chatRightEdge = CGRectGetMaxX(ideRect);
+            // Chain adjacent small icon buttons immediately to the left (e.g. ⋮)
+            BOOL extended = YES;
+            while (extended) {
+                extended = NO;
+                for (NSDictionary *btn in buttons) {
+                    CGRect r = NSRectToCGRect([btn[@"rect"] rectValue]);
+                    if (r.size.width <= 44.0 && CGRectGetMaxX(r) <= clusterLeftX + 2.0 && (clusterLeftX - CGRectGetMaxX(r)) <= 28.0) {
+                        if (r.origin.x < clusterLeftX) {
+                            clusterLeftX = r.origin.x;
+                            extended = YES;
+                        }
+                    }
+                }
+            }
+            // Chain adjacent small icon button immediately to the right (e.g. ⊟)
+            extended = YES;
+            while (extended) {
+                extended = NO;
+                for (NSDictionary *btn in buttons) {
+                    CGRect r = NSRectToCGRect([btn[@"rect"] rectValue]);
+                    if (r.size.width <= 44.0 && r.origin.x >= chatRightEdge - 2.0 && (r.origin.x - chatRightEdge) <= 28.0) {
+                        if (CGRectGetMaxX(r) > chatRightEdge) {
+                            chatRightEdge = CGRectGetMaxX(r);
+                            extended = YES;
+                        }
+                    }
+                }
+            }
+            CGFloat chatLeftEdge = winX + (_agySidebarCollapsed ? 80.0 : _agySidebarWidth);
+            if (clusterLeftX - chatLeftEdge < 120.0) {
+                chatLeftEdge = winX + 80.0;
+            }
+            CGFloat anchorX = MAX(winX + 96.0, clusterLeftX - 8.0);
+            _cachedAxAnchorRightX = anchorX;
+            _cachedAxAvailableGap = computeAntigravityAvailableGap(chatLeftEdge, anchorX, titleItems, buttons);
+            _cachedAxToolbarMidY = MAX(14.0, MIN(28.0, CGRectGetMidY(ideRect) - winBounds.origin.y));
+            _cachedAxValid = YES;
+            resolved = YES;
+        }
+
+        // Priority 2: AXSplitter-bounded Chat Header action cluster
+        if (!resolved && foundAuxSplit) {
+            NSMutableArray<NSValue *> *clusterRects = [NSMutableArray array];
+            for (NSDictionary *btn in buttons) {
+                CGRect r = NSRectToCGRect([btn[@"rect"] rectValue]);
+                if (r.origin.x >= auxSplitX - 240.0 && CGRectGetMaxX(r) <= auxSplitX + 4.0) {
+                    [clusterRects addObject:btn[@"rect"]];
+                }
+            }
+            [clusterRects sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+                CGFloat xa = [a rectValue].origin.x;
+                CGFloat xb = [b rectValue].origin.x;
+                if (xa > xb) return NSOrderedAscending;
+                if (xa < xb) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            if (clusterRects.count > 0) {
+                CGRect first = NSRectToCGRect([clusterRects[0] rectValue]);
+                CGFloat clusterLeftX = first.origin.x;
+                CGFloat centerSum = CGRectGetMidY(first) - winBounds.origin.y;
+                NSInteger count = 1;
+                for (NSUInteger i = 1; i < clusterRects.count; i++) {
+                    CGRect r = NSRectToCGRect([clusterRects[i] rectValue]);
+                    if ((clusterLeftX - CGRectGetMaxX(r)) <= 24.0) {
+                        clusterLeftX = MIN(clusterLeftX, r.origin.x);
+                        centerSum += CGRectGetMidY(r) - winBounds.origin.y;
+                        count++;
+                    } else {
+                        break;
+                    }
+                }
+                CGFloat chatLeftEdge = winX + (_agySidebarCollapsed ? 80.0 : _agySidebarWidth);
+                if (clusterLeftX - chatLeftEdge < 120.0) {
+                    chatLeftEdge = winX + 80.0;
+                }
+                CGFloat anchorX = MAX(winX + 96.0, clusterLeftX - 8.0);
+                _cachedAxAnchorRightX = anchorX;
+                _cachedAxAvailableGap = computeAntigravityAvailableGap(chatLeftEdge, anchorX, titleItems, buttons);
+                _cachedAxToolbarMidY = MAX(14.0, MIN(28.0, centerSum / (CGFloat)count));
+                _cachedAxValid = YES;
+                resolved = YES;
+            }
+        }
+
+        // Priority 3: Single-pane fallback (ONLY when right aux pane is NOT known open)
+        if (!resolved && !(_agyAuxPaneOpen && _agyAuxPanePercent > 10.0 && _agyAuxPanePercent < 85.0)) {
+            NSMutableArray<NSValue *> *rightRects = [NSMutableArray array];
+            for (NSDictionary *btn in buttons) {
+                CGRect r = NSRectToCGRect([btn[@"rect"] rectValue]);
+                if (r.origin.x >= rightEdge - 280.0 && r.origin.x < rightEdge - 2.0) {
+                    [rightRects addObject:btn[@"rect"]];
+                }
+            }
+            [rightRects sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+                CGFloat xa = [a rectValue].origin.x;
+                CGFloat xb = [b rectValue].origin.x;
+                if (xa > xb) return NSOrderedAscending;
+                if (xa < xb) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            if (rightRects.count > 0) {
+                CGRect first = NSRectToCGRect([rightRects[0] rectValue]);
+                CGFloat clusterLeftX = first.origin.x;
+                CGFloat centerSum = CGRectGetMidY(first) - winBounds.origin.y;
+                NSInteger count = 1;
+                for (NSUInteger i = 1; i < rightRects.count; i++) {
+                    CGRect r = NSRectToCGRect([rightRects[i] rectValue]);
+                    if ((clusterLeftX - CGRectGetMaxX(r)) <= 24.0) {
+                        clusterLeftX = MIN(clusterLeftX, r.origin.x);
+                        centerSum += CGRectGetMidY(r) - winBounds.origin.y;
+                        count++;
+                    } else {
+                        break;
+                    }
+                }
+                CGFloat chatLeftEdge = winX + (_agySidebarCollapsed ? 80.0 : _agySidebarWidth);
+                if (clusterLeftX - chatLeftEdge < 120.0) {
+                    chatLeftEdge = winX + 80.0;
+                }
+                CGFloat anchorX = MAX(winX + 96.0, clusterLeftX - 8.0);
+                _cachedAxAnchorRightX = anchorX;
+                _cachedAxAvailableGap = computeAntigravityAvailableGap(chatLeftEdge, anchorX, titleItems, buttons);
+                _cachedAxToolbarMidY = MAX(14.0, MIN(28.0, centerSum / (CGFloat)count));
+                _cachedAxValid = YES;
+                resolved = YES;
             }
         }
     }
 
-    if (count > 0 && bestLeftX < rightEdge) {
-        _cachedAxAnchorRightX = bestLeftX - 8.0;
-        _cachedAxAvailableGap = MAX(80.0, (_cachedAxAnchorRightX - winBounds.origin.x) - 360.0);
-        _cachedAxToolbarMidY = MAX(14.0, MIN(28.0, centerSum / (CGFloat)count));
-        _cachedAxValid = YES;
-        return YES;
+    if (!resolved) {
+        _cachedAxValid = NO;
     }
-
-    _cachedAxValid = NO;
-    return NO;
+    return resolved;
 }
 
 - (void)updateWindowPosition {
@@ -1297,6 +1772,22 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
             anchorRightX = _cachedAxAnchorRightX;
             availableGap = _cachedAxAvailableGap;
             toolbarMidY = _cachedAxToolbarMidY;
+        } else {
+            [self pollAntigravityAppStorageLayout];
+            CGFloat leftSidebarW = _agySidebarCollapsed ? 0.0 : _agySidebarWidth;
+            if (targetW - leftSidebarW < 360.0) leftSidebarW = 0.0;
+            CGFloat workspaceW = MAX(320.0, targetW - leftSidebarW);
+            CGFloat chatLeftEdge = mainTargetBounds.origin.x + (leftSidebarW > 0.0 ? leftSidebarW : 80.0);
+            if (_agyAuxPaneOpen && _agyAuxPanePercent > 10.0 && _agyAuxPanePercent < 85.0) {
+                CGFloat auxW = workspaceW * (_agyAuxPanePercent / 100.0);
+                CGFloat chatW = MAX(200.0, workspaceW - auxW);
+                CGFloat splitX = mainTargetBounds.origin.x + leftSidebarW + chatW;
+                anchorRightX = MAX(mainTargetBounds.origin.x + 96.0, splitX - 160.0);
+                availableGap = computeAntigravityAvailableGap(chatLeftEdge, anchorRightX, nil, nil);
+            } else {
+                anchorRightX = mainTargetBounds.origin.x + targetW - 160.0;
+                availableGap = computeAntigravityAvailableGap(chatLeftEdge, anchorRightX, nil, nil);
+            }
         }
     } else if ([self scanClaudeHeaderViaAX:targetApp.processIdentifier winBounds:mainTargetBounds]) {
         anchorRightX = _cachedAxAnchorRightX;
@@ -1356,13 +1847,23 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
         [self.webView evaluateJavaScript:layoutJs completionHandler:nil];
     }
 
-    // 垂直对齐到顶栏按钮中线（Claude 默认 22px，Antigravity 默认 20px）
-    CGFloat topPadding = MAX(1.0, toolbarMidY - (_capsuleHeight / 2.0) - 3.0);
+    // 垂直对齐到顶栏按钮中线（Claude 默认 22px，Antigravity 默认 20px），匹配 #overlay-root 6px 外晕留白
+    CGFloat topPadding = MAX(0.0, toolbarMidY - (_capsuleHeight / 2.0) - 6.0);
     CGFloat targetY = primaryScreenH - (mainTargetBounds.origin.y + topPadding + _currentHeight);
 
     NSRect targetFrame = NSMakeRect(targetX, targetY, _currentWidth, _currentHeight);
     if (!NSEqualRects(targetFrame, _panel.frame)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         [_panel setFrame:targetFrame display:YES animate:NO];
+        NSRect desiredWebFrame = NSMakeRect(targetFrame.size.width - kOverlayCanvasWidth,
+                                            targetFrame.size.height - kOverlayCanvasHeight,
+                                            kOverlayCanvasWidth,
+                                            kOverlayCanvasHeight);
+        if (!NSEqualRects(_webView.frame, desiredWebFrame)) {
+            [_webView setFrame:desiredWebFrame];
+        }
+        [CATransaction commit];
     }
 
     if (!_panel.isVisible) {
@@ -1387,6 +1888,10 @@ static BOOL isSupportedTargetBundle(NSString *bundleId) {
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     _lastThemeDetected = -1;
     _lastAvailableWidth = -1.0;
+    _lastStatusMtime = 0;
+    _lastStatusMtimeNsec = 0;
+    _lastStatusSize = 0;
+    self.lastStatusJson = nil;
     [self pollStatusFile];
     if ([self isClaudeOrSelfFrontmost]) {
         [self updateWindowPosition];

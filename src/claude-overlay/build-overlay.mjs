@@ -24,23 +24,6 @@ const DESIGN_ICONS = {
   couponWave: 'backgrounds/coupon-wave.svg',
 };
 
-function readIconDataUrl(name) {
-  const data = readFileSync(join(ASSET_DIR, `${name}.svg`));
-  return `data:image/svg+xml;base64,${data.toString('base64')}`;
-}
-
-function readImageDataUrl(name, extension, mimeType) {
-  const data = readFileSync(join(ASSET_DIR, `${name}.${extension}`));
-  return `data:${mimeType};base64,${data.toString('base64')}`;
-}
-
-const icons = {
-  refresh: readIconDataUrl('refresh'),
-  database: readIconDataUrl('database'),
-  clock: readIconDataUrl('clock'),
-  resetCredit: readImageDataUrl('reset-credit', 'png', 'image/png'),
-};
-
 const designIcons = Object.fromEntries(
   Object.entries(DESIGN_ICONS).map(([key, path]) => {
     const data = readFileSync(join(DESIGN_DIR, path));
@@ -76,8 +59,7 @@ const html = `<!doctype html>
       display: flex;
       align-items: center;
       justify-content: flex-end;
-      padding-top: 3px;
-      padding-right: 4px;
+      padding: 6px;
       background: transparent;
       z-index: 10;
     }
@@ -89,19 +71,43 @@ const html = `<!doctype html>
   <script>
     window.__forceMountTarget = document.getElementById('overlay-root');
     window.__codexUsageHeaderAccountHealth__ = ${getAccountHealth.toString()};
-    window.__codexUsageHeaderIcons__ = ${JSON.stringify(icons)};
     window.__codexUsageHeaderDesignIcons__ = ${JSON.stringify(designIcons)};
     window.__codexUsageHeaderDesignCSS__ = ${JSON.stringify(designCss)};
     window.__codexUsageHeaderSource__ = ${JSON.stringify(ROOT)};
     window.__codexUsageHeaderInitialSnapshot__ = null;
 
-    localStorage.setItem('codexQuotaHeader.settings.v1', JSON.stringify({
-      locale: 'zh-CN',
-      enableGoogleAiPro: true,
-      enableTokenUsage: true,
-      enableResetCredits: true,
-      maskAccountNames: true
-    }));
+    try {
+      const existing = JSON.parse(localStorage.getItem('codexQuotaHeader.settings.v1') || '{}') || {};
+      const defaults = {
+        locale: 'zh-CN',
+        enableGoogleAiPro: true,
+        enableTokenUsage: true,
+        enableResetCredits: true,
+        maskAccountNames: true,
+        headerPlatforms: 'both',
+        headerAgAccount: 'auto',
+        headerAgGroup: 'gemini',
+      };
+      let changed = false;
+      for (const [k, v] of Object.entries(defaults)) {
+        if (existing[k] === undefined) {
+          existing[k] = v;
+          changed = true;
+        }
+      }
+      if (changed || !localStorage.getItem('codexQuotaHeader.settings.v1')) {
+        localStorage.setItem('codexQuotaHeader.settings.v1', JSON.stringify(existing));
+      }
+    } catch (e) {}
+
+    window.codexUsageHeaderCommandV1 = function(serialized) {
+      try {
+        window.webkit?.messageHandlers?.overlay?.postMessage({
+          type: 'command',
+          raw: String(serialized || '')
+        });
+      } catch (e) {}
+    };
   </script>
   <script>
     ${injectedJs}
@@ -118,8 +124,8 @@ const html = `<!doctype html>
       const rect = capsule?.getBoundingClientRect();
       const capsuleW = rect ? Math.ceil(rect.width) : 368;
       const capsuleH = rect ? Math.ceil(rect.height) : 34;
-      const outW = expanded ? 606 : Math.max(46, Math.min(410, capsuleW + 8));
-      const outH = expanded ? 670 : Math.max(36, Math.min(44, capsuleH + 8));
+      const outW = expanded ? 610 : Math.max(54, Math.min(460, capsuleW + 14));
+      const outH = expanded ? 684 : Math.max(44, Math.min(48, capsuleH + 12));
       const sig = (expanded ? '1' : '0') + ':' + outW + ':' + outH + ':' + capsuleW + ':' + capsuleH;
       isCurrentlyExpanded = expanded;
       if (sig === lastNotifiedSignature) return;
@@ -147,9 +153,21 @@ const html = `<!doctype html>
 
     observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['class'] });
 
+    let capsuleResizeObserver = null;
+    function ensureCapsuleResizeObserver() {
+      const host = document.querySelector('codex-usage-header-host');
+      const capsule = host?.shadowRoot?.querySelector('.capsule');
+      if (!capsule || capsule.__overlayObserved) return;
+      capsule.__overlayObserved = true;
+      if (!capsuleResizeObserver && typeof ResizeObserver !== 'undefined') {
+        capsuleResizeObserver = new ResizeObserver(() => requestAnimationFrame(checkAndNotify));
+      }
+      capsuleResizeObserver?.observe(capsule);
+    }
+
     window.__setOverlayRightInset = function(rightInset) {
       const rootEl = document.getElementById('overlay-root');
-      if (rootEl) rootEl.style.paddingRight = (4 + Math.max(0, Number(rightInset) || 0)) + 'px';
+      if (rootEl) rootEl.style.paddingRight = (6 + Math.max(0, Number(rightInset) || 0)) + 'px';
     };
 
     window.__setClaudeLayout = function(availableWidth, windowWidth, rightInset) {
@@ -204,6 +222,7 @@ const html = `<!doctype html>
       if (data.extended) {
         window.__codexUsageHeaderSetExtendedUsage__?.(data.extended);
       }
+      ensureCapsuleResizeObserver();
       requestAnimationFrame(checkAndNotify);
     };
   </script>

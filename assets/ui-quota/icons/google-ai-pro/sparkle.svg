@@ -1,3 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-<path d="M12 2.5c.7 4.5 3 6.8 7.5 7.5-4.5.7-6.8 3-7.5 7.5-.7-4.5-3-6.8-7.5-7.5 4.5-.7 6.8-3 7.5-7.5Z" fill="#1688FF"/>
+<defs>
+  <linearGradient id="g-spark-4" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#4285f4"/>
+    <stop offset="38%" stop-color="#38b6ff"/>
+    <stop offset="72%" stop-color="#9b72cb"/>
+    <stop offset="100%" stop-color="#ff6b8b"/>
+  </linearGradient>
+</defs>
+<path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" stroke="url(#g-spark-4)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

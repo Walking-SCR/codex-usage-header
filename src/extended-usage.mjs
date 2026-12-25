@@ -18,8 +18,8 @@ import {
   closeSync,
   promises as fsPromises,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, win32 } from 'node:path';
+import { homedir } from 'node:os';
+import { join, win32 } from 'node:path';
 
 export const crossBasename = (p) => win32.basename(String(p || ''));
 import { request as httpRequest } from 'node:http';
@@ -901,9 +901,10 @@ export class GeminiQuotaManager {
         if (authFiles.length === 0) throw new Error('Antigravity auth files not found');
 
         if (targetAccount) {
+          const safeTarget = String(targetAccount).replace(/[^a-z0-9]/gi, '_');
           const targetFile = authFiles.find(f => {
             const base = crossBasename(f);
-            return base === targetAccount || base.includes(targetAccount);
+            return base === targetAccount || base.includes(targetAccount) || base.includes(safeTarget);
           });
           if (targetFile) {
             const singleRes = await this.fetchQuotaForFile(targetFile);

@@ -33,7 +33,6 @@ localStorage.setItem('codexQuotaHeader.settings.v1',JSON.stringify({locale:previ
 window.__codexUsageHeaderDesignIcons__=${JSON.stringify(iconUrls)};
 window.__codexUsageHeaderDesignCSS__=${JSON.stringify(css)};
 window.__codexUsageHeaderAccountHealth__=${getAccountHealth.toString()};
-window.__codexUsageHeaderIcons__={};
 </script><script src="/src/injected.js"></script><script>
 const now=Math.floor(Date.now()/1000);
 window.__codexUsageHeaderSetUsage__({

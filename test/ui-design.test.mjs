@@ -125,6 +125,20 @@ const overlayMain = readFileSync(join(root, 'src/claude-overlay/main.m'), 'utf8'
 assert.match(overlayMain, /scanClaudeHeaderViaAX/);
 assert.match(overlayMain, /pollLevelDbFallbackLayout/);
 
+// Variant A Google AI Era "Energy" contract assertions
+assert.match(renderer, /id="g-ring-ok"/, 'Shadow DOM must define Variant A hue-shifting energy ring gradients');
+assert.match(renderer, /--energy-angle/, 'Header capsule must define animated --energy-angle');
+assert.match(renderer, /inset:-4px;border-radius:inherit;background:var\(--g-energy-4\);filter:blur\(4px\)/, 'Capsule outer halo must stay tightened to 4px');
+assert.match(css, /inset:\s*-4px;[\s\S]*?filter:\s*blur\(4px\)/, 'Popover outer halo must stay tightened to 4px');
+assert.match(renderer, /available < 150/, 'Header capsule must enforce <150px primary-window tier');
+assert.match(renderer, /ultraPill\('GPT'/, 'Header capsule must use GPT label instead of CX');
+assert.match(renderer, /quota-config-toggle/, 'Popover header must expose configuration drawer trigger');
+assert.match(renderer, /quota-settings-drawer/, 'Popover must render inline header configuration drawer');
+assert.match(renderer, /data-hdr-plat="antigravity"/, 'Settings drawer must support single/dual platform toggle');
+assert.match(renderer, /data-hdr-acc="auto"/, 'Settings drawer must support Antigravity header account pin/auto');
+assert.match(renderer, /data-hdr-group="claude"/, 'Settings drawer must support Antigravity header model group');
+assert.match(renderer, /data-voucher-toggle="1"/, 'Reset voucher section must support unified expand/collapse');
+
 for (const asset of [
   'icons/common/app-logo.svg', 'icons/header/refresh.svg', 'icons/quota/clock.svg',
   'icons/quota/calendar.svg', 'icons/coupon/coupon.svg', 'icons/coupon/lightning.svg',

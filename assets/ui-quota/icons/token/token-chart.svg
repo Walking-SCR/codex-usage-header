@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-<rect x="3" y="12" width="3.2" height="8" rx="1.1" fill="#1688FF"/>
-<rect x="9" y="7" width="3.2" height="13" rx="1.1" fill="#1688FF"/>
-<rect x="15" y="3" width="3.2" height="17" rx="1.1" fill="#1688FF"/>
+<defs>
+  <linearGradient id="g-spark-4" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#4285f4"/>
+    <stop offset="38%" stop-color="#38b6ff"/>
+    <stop offset="72%" stop-color="#9b72cb"/>
+    <stop offset="100%" stop-color="#ff6b8b"/>
+  </linearGradient>
+</defs>
+<path d="M18 20V10M12 20V4M6 20v-6" stroke="url(#g-spark-4)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
