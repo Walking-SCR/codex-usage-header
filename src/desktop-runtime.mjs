@@ -34,6 +34,10 @@ export function desktopExecutableCandidates(options = {}) {
     const localAppData = env.LOCALAPPDATA || p.join(home, 'AppData', 'Local');
     const programFiles = env.ProgramFiles || 'C:\\Program Files';
     const programFilesX86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    if (options.client === 'antigravity') {
+      return [p.join(localAppData, 'Programs'), programFiles, programFilesX86]
+        .flatMap(root => ['Antigravity', 'Antigravity IDE'].map(name => p.join(root, name, 'Antigravity.exe')));
+    }
     return [
       p.join(localAppData, 'Microsoft', 'WindowsApps', 'ChatGPT.exe'),
       p.join(localAppData, 'Microsoft', 'WindowsApps', 'Codex.exe'),

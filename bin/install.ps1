@@ -40,7 +40,7 @@ if (-not $Node) {
     )
     foreach ($c in $Candidates) {
         if (Test-Path $c) {
-            $Node = Get-Item $c
+            $Node = Get-Command -Name $c -CommandType Application -ErrorAction Stop
             break
         }
     }

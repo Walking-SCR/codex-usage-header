@@ -68,6 +68,10 @@ export function locateClientExecutable(client = 'codex') {
     return candidates.find(existsSync) ?? candidates[0];
   }
   if (norm === 'antigravity') {
+    if (process.platform === 'win32') {
+      const paths = desktopExecutableCandidates({ client: norm });
+      return paths.find(existsSync) ?? paths[0];
+    }
     const candidates = [
       '/Applications/Antigravity.app/Contents/MacOS/Antigravity',
       '/Applications/Antigravity IDE.app/Contents/MacOS/Electron',
@@ -108,8 +112,11 @@ export function getDesktopAppProcessInfo(port = DEFAULT_PORT, client = 'codex') 
 
   if (process.platform === 'win32') {
     try {
-      const script = 'Get-CimInstance Win32_Process -Filter "Name=\'ChatGPT.exe\' or Name=\'Codex.exe\'" | Select-Object -ExpandProperty CommandLine';
+      const filter = client === 'antigravity' ? "Name='Antigravity.exe'"
+        : client === 'claude' ? "Name='Claude.exe'" : "Name='ChatGPT.exe' or Name='Codex.exe'";
+      const script = `Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object -ExpandProperty CommandLine`;
       const output = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+        windowsHide: true,
         encoding: 'utf8',
         timeout: 3000,
       });
@@ -311,7 +318,9 @@ export function fetchCdpTargets(port = DEFAULT_PORT) {
 }
 
 export function getAntigravityActivePort() {
-  const p = join(homedir(), 'Library/Application Support/Antigravity/DevToolsActivePort');
+  const roaming = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+  const p = join(process.platform === 'win32' ? roaming : join(homedir(), 'Library/Application Support'),
+    'Antigravity', 'DevToolsActivePort');
   try {
     if (!existsSync(p)) return null;
     const lines = readFileSync(p, 'utf8').split('\n');

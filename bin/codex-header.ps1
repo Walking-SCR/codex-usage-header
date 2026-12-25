@@ -27,7 +27,7 @@ $NodeBin = if ($env:CODEX_USAGE_HEADER_NODE) {
         $cand = @(
             "$env:ProgramFiles\nodejs\node.exe",
             "$env:LOCALAPPDATA\Programs\nodejs\node.exe",
-            "$env:ProgramFiles(x86)\nodejs\node.exe"
+            "${env:ProgramFiles(x86)}\nodejs\node.exe"
         ) | Where-Object { Test-Path $_ } | Select-Object -First 1
         if ($cand) { $cand } else { $null }
     }

@@ -26,6 +26,10 @@ const winEnv = {
   'ProgramFiles(x86)': 'C:\\Program Files (x86)',
 };
 const winCandidates = desktopExecutableCandidates({ platform: 'win32', env: winEnv, home: 'C:\\Users\\testuser' });
+const agCandidates = desktopExecutableCandidates({ platform: 'win32', env: winEnv, client: 'antigravity' });
+assert.equal(agCandidates[0], winEnv.LOCALAPPDATA + '\\Programs\\Antigravity\\Antigravity.exe');
+assert.ok(agCandidates.includes('C:\\Program Files\\Antigravity\\Antigravity.exe'));
+assert.ok(agCandidates.every(path => path.endsWith('\\Antigravity.exe')));
 assert.ok(winCandidates.includes('C:\\Users\\testuser\\AppData\\Local/Microsoft/WindowsApps/ChatGPT.exe'.replaceAll('/', '\\')));
 assert.ok(winCandidates.includes('C:\\Program Files/ChatGPT/ChatGPT.exe'.replaceAll('/', '\\')));
 
