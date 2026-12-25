@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -558,7 +558,15 @@ try {
   assert.ok(sweptFiles.includes(coldFile), '第 10 轮周期兜底扫描必须包含冷文件');
   tierEngine.dirty = true;
   await tierEngine.saveAsync(true);
-  assert.equal(statSync(tierStorage).mode & 0o777, 0o600, 'saveAsync 必须保持 0600 权限');
+  assert.equal(tierEngine.dirty, false, 'saveAsync 成功后应清除 dirty 状态');
+  assert.ok(existsSync(tierStorage), 'saveAsync 必须创建数据文件');
+  assert.equal(existsSync(`${tierStorage}.tmp.${process.pid}`), false, '保存后临时文件应被重命名');
+  const reloadedTierEngine = new TokenRollupEngine({ baseDir: testDir, sessionsDir, storagePath: tierStorage });
+  reloadedTierEngine.load();
+  assert.deepEqual(reloadedTierEngine.data.files, tierEngine.data.files, '异步保存的数据应能完整加载');
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(tierStorage).mode & 0o777, 0o600, 'saveAsync 必须保持 0600 权限');
+  }
 
   console.log("✓ Token rollup engine tests passed!");
 } finally {
